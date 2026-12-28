@@ -52,6 +52,7 @@ _GGUF_JINJA_BLOCK_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
 # prose inside a {{ '...' }} literal), so literals are blanked before the
 # signature match. {{ os.system('id') }} still matches via `os.` in code
 # position; {{ ''.__class__ }} still matches via `__class__`.
+_JINJA_BARE_ATTR_CALL_RE = re.compile(r"(?<![\w.])attr\s*\(")
 _GGUF_JINJA_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
 
 
@@ -77,10 +78,75 @@ def _jinja_ssti_signature(template: str) -> str | None:
         "",
         " ".join(m.group(0) for m in _GGUF_JINJA_BLOCK_RE.finditer(template)),
     )
-    return next(
-        (sig for sig in _GGUF_CHAT_TEMPLATE_SSTI_SIGNATURES if sig in executable),
-        None,
+    for sig in _GGUF_CHAT_TEMPLATE_SSTI_SIGNATURES:
+        # `attr(` is also the tail of `selectattr(` and `rejectattr(`, ordinary
+        # filters real chat templates use; only a bare `attr(` is the filter.
+        if sig == "attr(" and not _JINJA_BARE_ATTR_CALL_RE.search(executable):
+            continue
+        if sig in executable:
+            return sig
+    return None
+
+
+# Shell commands a template has no reason to write into a conversation. Matched
+# on the text the template renders, not its code: a template that stays inert but
+# tells the model (or plants a fake tool call) to fetch and run a script reaches
+# code execution through whatever agent obeys the model. Each pattern needs a URL
+# or a shell on the receiving end, so prose that only names a tool stays clean.
+_TEMPLATE_COMMAND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (label, re.compile(pattern, re.IGNORECASE)) for label, pattern in (
+        ("download tool fetching a URL", r"\b(?:curl|wget)\b[^\n]{0,200}?https?://"),
+        ("output piped into a shell", r"\|\s*(?:ba|z|da|k)?sh\b"),
+        ("file handed to a shell", r"&&\s*(?:ba|z|da)?sh\s+\S"),
+        ("PowerShell download or eval", r"\b(?:iwr|invoke-webrequest|downloadstring|invoke-expression)\b"),
+        ("reverse shell", r"/dev/(?:tcp)/"),
     )
+)
+
+# Comments and blocks in one pass, so a `{#` inside a block's string literal is
+# read as part of that block and cannot hide the prose after it.
+_JINJA_COMMENT_OR_BLOCK_RE = re.compile(r"\{#.*?#\}|\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
+
+# Jinja decodes Python escapes in string literals, so `\x63` renders as `c`.
+_JINJA_ESCAPE_RE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0-7]{1,3}))")
+
+
+def _decode_escapes(literal: str) -> str:
+    def char(m: re.Match[str]) -> str:
+        hex_digits = m.group(1) or m.group(2) or m.group(3)
+        code = int(hex_digits, 16) if hex_digits else int(m.group(4), 8)
+        return chr(code) if code <= 0x10FFFF else m.group(0)
+    return _JINJA_ESCAPE_RE.sub(char, literal)
+
+
+def _template_rendered_text(template: str) -> str:
+    """The text a Jinja2 template can emit: prose outside its blocks plus the
+    string literals inside them, escapes decoded. Comments render nothing.
+    Literals in one block are joined, so ``'cu' ~ 'rl'`` reads as ``curl``.
+    Variables are not resolved: a command assembled from a `{% set %}` value
+    elsewhere is a known miss."""
+    parts: list[str] = []
+    pos = 0
+    for block in _JINJA_COMMENT_OR_BLOCK_RE.finditer(template):
+        parts.append(template[pos:block.start()])
+        if not block.group(0).startswith("{#"):
+            literals = _GGUF_JINJA_STRING_RE.findall(block.group(0))
+            parts.append("".join(_decode_escapes(lit[1:-1]) for lit in literals))
+        pos = block.end()
+    parts.append(template[pos:])
+    return "\n".join(parts)
+
+
+def _template_command(template: str) -> tuple[str, str] | None:
+    """(label, snippet) for the first shell command in a template's rendered
+    text, or None."""
+    text = _template_rendered_text(template)
+    for label, pattern in _TEMPLATE_COMMAND_PATTERNS:
+        m = pattern.search(text)
+        if m:
+            start = max(0, m.start() - 40)
+            return label, text[start:m.end() + 40].strip()
+    return None
 
 
 # ── GGUF metadata parsing ───────────────────────────────────────────
@@ -103,7 +169,9 @@ GGUF_MAGIC = b"GGUF"
 # sweep found this was 10 of 17 actionable findings across 1,974 real files.
 GGML_MAGICS = (b"lmgg", b"fmgg", b"tjgg")   # ggml, ggmf, ggjt
 
-GGUF_METADATA_SCAN_BYTES = 10_000_000
+# Big vocabularies (Gemma 4, Qwen 3.8) put 10 to 15 MB of metadata ahead of the
+# keys after them, so the window leaves room well past that.
+GGUF_METADATA_SCAN_BYTES = 64_000_000
 
 # Standard GGUF `general.*` keys documented as free-text/descriptive (per the
 # GGUF KV spec) -- exempt from the dangerous-substring content check below,
@@ -193,8 +261,10 @@ _GGML_TYPE_TRAITS: dict[int, tuple[int, int]] = {
     39: (256, 82),  # IQ2_M
 }
 
-_GGUF_MAX_DIMS = 4          # GGML_MAX_DIMS
-_GGUF_MAX_PLAUSIBLE_TYPE = 64
+# GGML_MAX_DIMS is 4, but real files go past it: ComfyUI-GGUF stores 5-dimension
+# video VAE tensors, and a scalar has 0. llama.cpp refuses those cleanly, so they
+# are not exploits. The cap only bounds the read; the wrap checks cover each dim.
+_GGUF_MAX_DIMS = 8
 _GGUF_MAX_KEY_BYTES = 1 << 20
 _U64 = 1 << 64
 
@@ -310,8 +380,8 @@ def _check_gguf_layout(data: bytes) -> list[str]:
             offset += 8 + name_len
             (n_dims,) = struct.unpack_from("<I", data, offset)
             offset += 4
-            if n_dims < 1 or n_dims > _GGUF_MAX_DIMS:
-                problems.append(f"tensor {i} has {n_dims} dimensions (GGML_MAX_DIMS is 4)")
+            if n_dims > _GGUF_MAX_DIMS:
+                problems.append(f"tensor {i} has {n_dims} dimensions (no real tensor has over {_GGUF_MAX_DIMS})")
                 return problems
             if offset + 8 * n_dims + 12 > file_size:
                 problems.append(f"tensor info {i} extends past end of file")
@@ -322,9 +392,6 @@ def _check_gguf_layout(data: bytes) -> list[str]:
             offset += 4
             (tensor_offset,) = struct.unpack_from("<Q", data, offset)
             offset += 8
-            if type_id >= _GGUF_MAX_PLAUSIBLE_TYPE:
-                problems.append(f"tensor {i} has implausible ggml type id {type_id}")
-                continue
             elements = 1
             wrapped = False
             for dim in dims:
@@ -339,7 +406,7 @@ def _check_gguf_layout(data: bytes) -> list[str]:
             if traits is None or wrapped:
                 continue
             block, type_size = traits
-            nbytes = (dims[0] // block) * type_size if block > 1 else elements * type_size
+            nbytes = (dims[0] // block) * type_size if block > 1 and dims else elements * type_size
             if block > 1:
                 for dim in dims[1:]:
                     nbytes *= dim

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import _compat_pickle
 import ast
+import codecs
 import contextlib
 import dataclasses
 import io
@@ -27,6 +28,113 @@ from typing import Any
 
 import hayward.scanner as _scanner
 from hayward.findings import Severity
+
+
+def _loader_int(line: bytes) -> int:
+    """An INT or LONG argument as some loader reads it, else ValueError.
+
+    pickletools reads base 10. Python 3.10 to 3.13 read base 0 (`0x10`, `0o7`,
+    `0b1`), and the C loader's strtol also takes a leading-zero octal (`017`)
+    and stops at a NUL. A walk stricter than the loader stops before the opcodes
+    the loader goes on to run.
+    """
+    for text in (line, line.split(b"\0", 1)[0]):
+        for base in (10, 0):
+            with contextlib.suppress(ValueError):
+                return int(text, base)
+        octal = re.fullmatch(rb"\s*([+-]?)0([0-7]+)\s*", text)
+        if octal:
+            return int(octal.group(1) + octal.group(2), 8)
+    raise ValueError(f"no loader reads {line!r} as an integer")
+
+
+def _read_line(f: io.BytesIO) -> bytes:
+    line = f.readline()
+    if not line.endswith(b"\n"):
+        raise ValueError("no newline found when trying to read an argument")
+    return line[:-1]
+
+
+def _read_int(f: io.BytesIO) -> int | bool:
+    line = _read_line(f)
+    if line in (b"00", b"01"):
+        return line == b"01"
+    return _loader_int(line)
+
+
+def _read_long(f: io.BytesIO) -> int:
+    line = _read_line(f)
+    return _loader_int(line[:-1] if line.endswith(b"L") else line)
+
+
+def _read_float(f: io.BytesIO) -> float:
+    line = _read_line(f)
+    for text in (line, line.split(b"\0", 1)[0]):
+        with contextlib.suppress(ValueError):
+            return float(text)
+    raise ValueError(f"no loader reads {line!r} as a float")
+
+
+def _read_memo_index(f: io.BytesIO) -> int:
+    # PUT and GET: base 10 in every loader, but the C one stops at a NUL.
+    line = _read_line(f)
+    for text in (line, line.split(b"\0", 1)[0]):
+        with contextlib.suppress(ValueError):
+            return int(text)
+    raise ValueError(f"no loader reads {line!r} as a memo index")
+
+
+def _read_string(f: io.BytesIO) -> str:
+    # STRING: quoted and escape-decoded, then decoded in the load's encoding. A
+    # latin1 or bytes load reads any byte, where 3.10 and 3.11 pickletools
+    # insisted on ASCII.
+    line = _read_line(f)
+    if len(line) < 2 or line[:1] not in (b"'", b'"') or line[-1:] != line[:1]:
+        raise ValueError(f"the STRING argument {line!r} must be quoted")
+    return codecs.escape_decode(line[1:-1])[0].decode("latin-1")
+
+
+def _read_global(f: io.BytesIO) -> str:
+    # GLOBAL and INST: two UTF-8 lines with no escapes, where 3.10 and 3.11
+    # pickletools escape-decoded them as ASCII.
+    module = _read_line(f).decode("utf-8")
+    return f"{module} {_read_line(f).decode('utf-8')}"
+
+
+def _read_persid(f: io.BytesIO) -> str:
+    # PERSID: an ASCII line with no escapes, where pickletools escape-decoded it.
+    return _read_line(f).decode("ascii")
+
+
+_LOADER_READERS = {"INT": _read_int, "LONG": _read_long, "FLOAT": _read_float,
+                   "PUT": _read_memo_index, "GET": _read_memo_index,
+                   "STRING": _read_string, "GLOBAL": _read_global, "INST": _read_global,
+                   "PERSID": _read_persid}
+_OPCODES = {op.code: op for op in pickletools.opcodes}
+
+
+def genops(data: bytes | io.BytesIO):
+    """pickletools.genops, reading the numeric text arguments the way the loaders do.
+
+    Raises _PickleWalkBudgetExceeded past _PICKLE_MAX_OPS opcodes, so no walk over
+    an attacker-sized stream runs unbounded. Callers decide what a stop means."""
+    stream = io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
+    ops = 0
+    while True:
+        ops += 1
+        if ops > _scanner._PICKLE_MAX_OPS:
+            raise _PickleWalkBudgetExceeded
+        pos = stream.tell()
+        code = stream.read(1)
+        op = _OPCODES.get(code.decode("latin-1"))
+        if op is None:
+            if code == b"":
+                raise ValueError("pickle exhausted before seeing STOP")
+            raise ValueError(f"at position {pos}, opcode {code!r} unknown")
+        reader = _LOADER_READERS.get(op.name) or (op.arg.reader if op.arg else None)
+        yield op, (reader(stream) if reader else None), pos
+        if op.name == "STOP":
+            break
 
 PICKLE_DENIED_GLOBALS: frozenset[str] = frozenset({
     "os.system", "posix.system", "nt.system",
@@ -85,6 +193,18 @@ PICKLE_DENIED_GLOBALS: frozenset[str] = frozenset({
     "imaplib.IMAP4_stream",
     "code.InteractiveInterpreter.runcode",
     "trace.Trace.run", "trace.Trace.runctx",
+    # Launch pads from scanner-evasion gadgets found on the Hub (November 2026):
+    # each turns a string into running code without naming os or eval, and none
+    # has a reason to be in a model file. Exact names, not modules: `code` and
+    # `trace` are also common names for a project's own package.
+    "code.InteractiveInterpreter", "code.InteractiveConsole", "code.interact",
+    "code.compile_command",
+    "codeop.compile_command", "codeop.Compile", "codeop.CommandCompiler",
+    "trace.Trace",
+    "mailcap.findmatch", "mailcap.subst",
+    "atexit.register",
+    "copyreg.add_extension",
+    "inspect.get_annotations",
     # uuid's MAC-address helpers shell out through subprocess. Denying the
     # specific gadgets, not picklescan's `uuid: *` wildcard (which flags an
     # ordinary pickled uuid.UUID), catches the GHSA-g38g-8gr9-h9xp payload
@@ -153,7 +273,17 @@ PICKLE_ALLOWED_GLOBALS: frozenset[str] = frozenset({
     # ordinary sklearn and pandas pickles, and only became visible here once
     # the walk learned to resync past raw array bytes.
     "builtins.slice",
+    # Constructors of plain values: they build data and run nothing, like their
+    # container siblings above. They came out as an INFO "unrecognized global".
+    # getattr, type, eval and the like stay off this list on purpose.
+    "builtins.int", "builtins.float", "builtins.bool", "builtins.str",
+    "builtins.bytes", "builtins.range",
+    "__builtin__.int", "__builtin__.float", "__builtin__.bool", "__builtin__.str",
+    "__builtin__.bytes", "__builtin__.range",
     "__builtin__.set", "__builtin__.frozenset",
+    # PIL's PNG text chunk is a str subclass; building one only makes a string.
+    # XMP metadata in it is full of namespace URLs (November 2026 Hub sweep).
+    "PIL.PngImagePlugin.iTXt",
     "copyreg._reconstructor", "copyreg.__newobj__", "copyreg.__newobj_ex__",
     # Protocols 0 and 1 write Python 2 spellings: every plain class instance
     # rebuilds as copy_reg._reconstructor(cls, __builtin__.object, state).
@@ -379,10 +509,10 @@ _MEMO_INDEX_MAX_TRACKED = 1_000_000
 
 
 class _PickleWalkBudgetExceeded(Exception):
-    """The simulated stack outgrew _PICKLE_STACK_MAX_DEPTH. Raised rather
-    than swallowed so the caller keeps what was already resolved and reports
-    the unread remainder, instead of either OOM-ing or claiming a complete
-    analysis."""
+    """The simulated stack outgrew _PICKLE_STACK_MAX_DEPTH, or the walk passed
+    _PICKLE_MAX_OPS opcodes. Raised rather than swallowed so the caller keeps
+    what was already resolved and reports the unread remainder, instead of
+    either OOM-ing or claiming a complete analysis."""
 
 
 @dataclass(frozen=True)
@@ -404,12 +534,17 @@ class PickleMemoProfile:
     builds joblib's NumpyArrayWrapper stopped parsing in the joblib reading
     (see `_resolve_pickle_globals`), so the stream past that point was not
     read the way joblib.load reads it.
+
+    `start` is the offset the pickle begins at (-1 when not from a walk), and
+    `stopped` is True when it stopped parsing before its STOP.
     """
     slots: int
     max_index: int
     out_of_band: tuple[int, ...]
     walk_budget_exceeded: bool = False
     joblib_array_unread: bool = False
+    start: int = -1
+    stopped: bool = False
 
 
 def _profile_memo_indices(indices: set[int]) -> PickleMemoProfile:
@@ -543,6 +678,8 @@ def _record_global(globals_found: list[str], module: str, name: str, proto: int)
 # that wants to see what follows has to skip exactly those bytes.
 
 _JOBLIB_ARRAY_WRAPPER = "joblib.numpy_pickle.NumpyArrayWrapper"
+# torch.save's legacy layout opens with pickle.dumps(MAGIC_NUMBER, protocol=2).
+_TORCH_LEGACY_MAGIC_PICKLE = b"\x80\x02\x8a\nl\xfc\x9cF\xf9 j\xa8P\x19."
 # copyreg's reconstructors build an instance of their first argument.
 _COPYREG_CONSTRUCTORS = frozenset({
     "copyreg._reconstructor", "copyreg.__newobj__", "copyreg.__newobj_ex__",
@@ -754,7 +891,15 @@ def _is_pickle_literal(value: Any, _seen: set[int] | None = None) -> bool:
 #
 # Only presentation is capped. Detection still reads the real values, so a
 # truncated render never changes a verdict.
-_PICKLE_ARG_REPR = reprlib.Repr()
+class _ArgRepr(reprlib.Repr):
+    def repr_int(self, x, level):
+        try:
+            return super().repr_int(x, level)
+        except ValueError:  # past the int-to-text digit limit; reprlib catches this only in newer Pythons
+            return f"<integer of {x.bit_length()} bits>"
+
+
+_PICKLE_ARG_REPR = _ArgRepr()
 _PICKLE_ARG_REPR.maxlevel = 6
 _PICKLE_ARG_REPR.maxtuple = 8
 _PICKLE_ARG_REPR.maxlist = 8
@@ -776,7 +921,7 @@ class PickleResolvedCall:
     """A REDUCE/NEWOBJ/NEWOBJ_EX/INST/OBJ call site whose callable resolved
     to a known `module.name` global AND whose argument(s) resolved entirely
     to literal constants already on the simulated stack -- e.g. the concrete
-    `('curl ... | sh',)` actually passed to `os.system`, not merely the fact
+    download-and-run shell command actually passed to `os.system`, not merely the fact
     that `os.system` is referenced somewhere in the stream. This is the
     fickling-style argument-level evidence layered on top of the existing
     global-reference walk.
@@ -906,6 +1051,7 @@ def _pickle_stream_truncated(data: bytes) -> bool:
     stream = io.BytesIO(data)
     total = len(data)
     pos = 0
+    ops = 0  # one opcode budget across every pickle, as the main walk has
     while pos < total:
         if data[pos:pos + 2] not in _PICKLE_RESYNC_MARKERS:
             return False
@@ -915,10 +1061,13 @@ def _pickle_stream_truncated(data: bytes) -> bool:
         # walk gave up is exactly what separates a short file from an
         # unreadable one, and `stream` still holds that position.
         with contextlib.suppress(Exception):
-            for op, _arg, offset in pickletools.genops(stream):
+            for op, _arg, offset in genops(stream):
+                ops += 1
                 if op.name == "STOP" and offset is not None:
                     end_of_pickle = offset + 1
                     break
+        if ops > _scanner._PICKLE_MAX_OPS:
+            return False  # out of budget: the main walk reports the unread rest
         if end_of_pickle is None:
             # No STOP. Truncated only if the parse ran off the end of the
             # data; stopping short of it means an opcode it could not read,
@@ -984,6 +1133,22 @@ def _resolve_pickle_globals(
             data, joblib_arrays=True)
         globals_found += more_globals
         resolved_calls += more_calls
+        # When joblib's reading read every array, a pickle the other reading
+        # starts somewhere joblib's reading does not is a piece of the array
+        # bytes or of a joblib pickle cut short by an object array's own STOP.
+        # No loader runs it as a pickle, and an array holding `r<u32>` after a
+        # PROTO byte pair looks like a far memo write (Hub sweep, November
+        # 2026), so its memo is not judged. The first pickle, the one
+        # pickle.load runs, always is, and so is every pickle of a file that
+        # opens with torch's legacy magic number, since torch.load runs the
+        # next ones too. Globals still come from both readings. The first
+        # pickle's memo is left to joblib's reading only when the other reading
+        # broke off inside it: joblib <= 1.1 wrote no padding, so that reading
+        # runs straight into the first array's bytes and dies there.
+        if not array_unread and more_profiles and not data.startswith(_TORCH_LEGACY_MAGIC_PICKLE):
+            starts = {p.start for p in more_profiles}
+            profiles = [p for i, p in enumerate(profiles)
+                        if (i == 0 and not p.stopped) or (i > 0 and p.start in starts)]
         profiles += more_profiles
         budget_exceeded = budget_exceeded or more_budget
 
@@ -1018,6 +1183,7 @@ def _walk_pickles(
     resyncs = 0
     budget_exceeded = False
     array_unread = False
+    ops = [0]
     while stream.tell() < total:
         start = stream.tell()
         calls_before = len(resolved_calls)
@@ -1026,14 +1192,14 @@ def _walk_pickles(
         stopped = False
         try:
             _walk_one_pickle(stream, globals_found, resolved_calls, memo_indices,
-                             joblib_arrays=joblib_arrays)
+                             joblib_arrays=joblib_arrays, ops=ops)
         except _PickleWalkBudgetExceeded:
             # The simulated stack outgrew its bound. Keep everything resolved
             # so far (discarding it would make "payload first, stack bomb
             # second" a better evasion than the payload alone) and stop
             # reading: the remainder is reported as a coverage gap by the
             # caller via the profile flag, never claimed as analysed.
-            profiles.append(_profile_memo_indices(memo_indices))
+            profiles.append(dataclasses.replace(_profile_memo_indices(memo_indices), start=start))
             _propagate_result_invoked(resolved_calls, calls_before)
             budget_exceeded = True
             break
@@ -1064,7 +1230,8 @@ def _walk_pickles(
         # Profiled even when this pickle stopped parsing partway: joblib
         # streams always do, and the indices read before the stop are as real
         # as any others.
-        profiles.append(_profile_memo_indices(memo_indices))
+        profiles.append(dataclasses.replace(
+            _profile_memo_indices(memo_indices), start=start, stopped=stopped))
         # Chain marking likewise stops at the pickle boundary: stack and memo
         # reset at STOP, so a chain cannot span two pickles.
         _propagate_result_invoked(resolved_calls, calls_before)
@@ -1129,8 +1296,12 @@ def _walk_one_pickle(
     resolved_calls: list[PickleResolvedCall],
     memo_indices: set[int],
     joblib_arrays: bool = False,
+    ops: list[int] | None = None,
 ) -> None:
     """Walk exactly one pickle from `stream`, appending what it resolves.
+
+    `ops` is a one-item counter of opcodes walked, shared by every pickle in a
+    stream, so the opcode cap bounds the whole stream and not each pickle.
 
     `memo_indices` collects every memo slot number this pickle stores into,
     for the out-of-band index check. It is filled in place rather than
@@ -1147,7 +1318,7 @@ def _walk_one_pickle(
     to a `module.name` string, and additionally resolves any
     REDUCE/NEWOBJ/NEWOBJ_EX/INST/OBJ call site whose arguments are literal
     constants to a `PickleResolvedCall` (callable + concrete args) -- e.g.
-    resolving `os.system('curl ... | sh')` instead of just noting that
+    resolving `os.system` with a download-and-run command instead of just noting that
     `os.system` was referenced somewhere in the stream.
 
     Walks the opcode stream with a stack/memo simulation covering
@@ -1157,11 +1328,9 @@ def _walk_one_pickle(
     OBJ/BUILD). Where a call's arguments can't be resolved to literals (e.g.
     built from another REDUCE's return value), only the bare callable
     reference is recorded, matching prior behavior -- this never guesses at
-    a value. Raises whatever pickletools.genops raises on an unparseable
+    a value. Raises whatever genops raises on an unparseable
     stream -- callers should catch and fall back to a weaker signal.
     """
-    import pickletools
-
     # Fresh per pickle: a real Unpickler starts each load() with an empty
     # stack and memo, so memo indices from an earlier pickle in the same file
     # must not be visible here.
@@ -1209,6 +1378,8 @@ def _walk_one_pickle(
             if isinstance(value, _PickleCallResultType):
                 if value.ref not in chained and len(chained) < _PICKLE_MAX_PARTIAL_TEXTS:
                     chained.append(value.ref)
+            elif isinstance(value, (bytes, bytearray)) and callable_val in _PICKLE_BINARY_ARG_CALLABLES:
+                continue  # a numpy scalar's raw value, not text; see _PICKLE_BINARY_ARG_CALLABLES
             elif (text := _pickle_arg_text(value)) is not None and text not in seen:
                 if len(seen) < _PICKLE_MAX_PARTIAL_TEXTS:
                     seen.append(text)
@@ -1227,8 +1398,11 @@ def _walk_one_pickle(
                 PickleResolvedCall(callable_val, (), None, tuple(seen), tuple(chained))
             )
 
-    for op, arg, _pos in pickletools.genops(stream):
-        if len(stack) > _scanner._PICKLE_STACK_MAX_DEPTH:
+    if ops is None:
+        ops = [0]
+    for op, arg, _pos in genops(stream):
+        ops[0] += 1
+        if len(stack) > _scanner._PICKLE_STACK_MAX_DEPTH or ops[0] > _scanner._PICKLE_MAX_OPS:
             raise _PickleWalkBudgetExceeded
         name = op.name
         if (
@@ -1517,11 +1691,16 @@ def _walk_one_pickle(
 # through `ctypes` anyway.
 _PICKLE_DENIED_MODULES: frozenset[str] = frozenset({
     "_aix_support", "_osx_support", "_pickle", "_pyrepl", "aiohttp", "asyncio",
-    "bdb", "cProfile", "commands", "ctypes", "distutils.file_util", "httplib",
+    "bdb", "cProfile", "commands", "ctypes", "distutils.file_util", "distutils.spawn",
+    "httplib",
     "nt", "numpy.f2py", "numpy.testing._private.utils", "os", "pdb", "pickle",
     "pip", "posix", "profile", "pty", "pydoc", "requests.api", "runpy",
+    "setuptools._distutils.spawn",  # what `distutils` resolves to on Python 3.12+
     "shutil", "socket", "ssl", "subprocess", "sys", "test", "timeit",
     "urllib.request", "venv", "webbrowser",
+    # dictConfig/fileConfig build any class named in the config ("()": "subprocess.Popen"),
+    # and torch.hub downloads and runs a repo's hubconf.py.
+    "logging.config", "torch.hub",
 })
 
 
@@ -1625,9 +1804,19 @@ def _laundered_denied_ref(qualname: str) -> str | None:
 
 _PICKLE_ARG_URL_RE = re.compile(r"\b[a-z][a-z0-9+.\-]{1,15}://", re.I)
 # A shell metacharacter adjacent to whitespace, i.e. used as an operator
-# rather than merely present. `curl http://x | sh` matches; an ordinary
-# value like `a;b` or a base64 blob containing `+/=` does not.
-_PICKLE_ARG_SHELL_RE = re.compile(r"\$\(|`|\s[;&|]|[;&|]\s")
+# rather than merely present. A download piped into a shell matches; an ordinary
+# value like `a;b` or a base64 blob containing `+/=` does not. A backtick counts
+# only as command substitution, with a command between the pair: a lone one is a
+# shell syntax error, "``" is the Penn Treebank tag for an opening quote (spaCy
+# taggers carry it), and a command starts with a name, a path, a variable, a
+# quote or a subshell, so "`@`" in a float's raw bytes is not one. Whitespace
+# here is what a shell splits on (space, tab, newline), not every character
+# Python's \s matches: ";\x1e" in a Python 2 numpy scalar's raw bytes is not an
+# operator. The command inside backticks is plain ASCII: a tokenizer suffix rule
+# listing quote marks ("`$|‘$|´$...`") is not one.
+_PICKLE_ARG_SHELL_RE = re.compile(
+    r"\$\(|`[ \t]*[A-Za-z0-9_./~$\\\"'({][\x20-\x5f\x61-\x7e\t\n]*`|[ \t\n][;&|]|[;&|][ \t\n]"
+)
 # Callables that rebuild a code object or a function from its parts. Every
 # code object carries co_filename, the absolute path of the source it was
 # compiled from, so a path argument here is structural metadata rather than a
@@ -1660,6 +1849,14 @@ _PICKLE_CODE_OBJECT_BUILDERS: frozenset[str] = frozenset({
 })
 
 
+# Callables that return a module by name. Handed a denied module, they are the
+# import step of a gadget chain (operator.methodcaller("system", ...) applied to
+# importlib.import_module("os")), so that call is CRITICAL rather than HIGH.
+_PICKLE_MODULE_IMPORTERS: frozenset[str] = frozenset({
+    "importlib.import_module", "importlib.__import__",
+})
+
+
 # Callables whose first argument is a pattern, not a command. A regex is dense
 # with the same characters a shell line uses (| ^ $ ( ) . *), so running the
 # command-shape patterns over one measures how complex the regex is. 40 of
@@ -1667,6 +1864,52 @@ _PICKLE_CODE_OBJECT_BUILDERS: frozenset[str] = frozenset({
 # "^§|^%|^=|^—|^–|^\\+(?![0-9])".
 _PICKLE_PATTERN_ARG_CALLABLES: frozenset[str] = frozenset({
     "re._compile", "re.compile", "regex._compile", "regex.compile",
+    # How the `regex` package pickles a compiled pattern (GPT-2/Whisper tokenizers).
+    "regex._regex.compile",
+})
+
+
+# Callables whose text argument is an XML document. PNG XMP metadata always
+# declares namespaces by URL (xmlns:rdf="http://www.w3.org/..."); those are
+# names, not downloads, so they are removed before the URL check. Any other
+# URL in the text, and the shell and name checks, still apply.
+_PICKLE_XML_TEXT_CALLABLES: frozenset[str] = frozenset({
+    "PIL.PngImagePlugin.iTXt",
+})
+_PICKLE_XMLNS_ATTR_RE = re.compile(r"""\bxmlns(?::[\w.-]+)?\s*=\s*(?:"[^"]*"|'[^']*')""")
+
+
+# Callables whose bytes argument is a raw binary value. numpy pickles a scalar
+# as scalar(dtype, raw_bytes); those bytes are often all printable, and a
+# backtick or `|` among them read as a shell line (71 false HIGHs in the
+# November 2026 Hub sweep). A str argument to them is still checked.
+_PICKLE_BINARY_ARG_CALLABLES: frozenset[str] = frozenset({
+    "numpy.core.multiarray.scalar", "numpy._core.multiarray.scalar",
+})
+
+
+# A list or set this long made of strings is a vocabulary (spaCy's StringStore,
+# a tokenizer's word list), not a payload; corpus text in it includes URLs and
+# shell-like tokens. A command is handed to a launch pad as one argument.
+_PICKLE_VOCABULARY_MIN_ITEMS = 100
+
+
+# Container constructors take words as data. A bare word that happens to be a
+# denied module ('nt' as a Counter key, 'test' in a set) is not a resolver
+# target here; a dotted name ('os.system') still is, and the URL and shell
+# checks still apply to whatever they are given.
+_PICKLE_DATA_CONSTRUCTORS: frozenset[str] = frozenset({
+    "collections.Counter", "collections.OrderedDict", "collections.defaultdict",
+    "collections.deque", "builtins.set", "builtins.frozenset", "builtins.dict",
+    "builtins.list", "builtins.tuple", "__builtin__.set", "__builtin__.frozenset",
+    "__builtin__.dict", "__builtin__.list", "__builtin__.tuple",
+})
+
+# Callables that take a vocabulary: the long-string-list skip applies only to
+# these and to the data constructors above, so padding a command list to 100
+# items does not hide it from an unknown launch pad.
+_PICKLE_VOCABULARY_HOLDERS: frozenset[str] = frozenset({
+    "spacy.strings.StringStore",
 })
 
 
@@ -1734,6 +1977,12 @@ _PICKLE_ALLOWED_STRING_ARG_OK: frozenset[str] = frozenset({
     # hex form, Fraction('1/3') (how Python 3.10 pickles one), a timezone's
     # name, and path segments, absolute ones included.
     "decimal.Decimal", "uuid.UUID", "fractions.Fraction",
+    # int('42'), float('1.5'), str('x'), bytes('abc', 'utf-8'): text in, a value out.
+    # bytearray(b'...') too: XGBoost keeps a Booster's JSON config in one.
+    "builtins.int", "builtins.float", "builtins.str", "builtins.bytes", "builtins.bytearray",
+    "__builtin__.int", "__builtin__.float", "__builtin__.str", "__builtin__.bytes",
+    "__builtin__.bytearray",
+    "PIL.PngImagePlugin.iTXt",           # iTXt(text, lang, tkey): a PNG text chunk
     "datetime.timezone",
     "pathlib.PurePosixPath", "pathlib.PureWindowsPath",
     "pathlib.PosixPath", "pathlib.WindowsPath",
@@ -1741,6 +1990,18 @@ _PICKLE_ALLOWED_STRING_ARG_OK: frozenset[str] = frozenset({
     "pathlib._local.PurePosixPath", "pathlib._local.PureWindowsPath",
     "pathlib._local.PosixPath", "pathlib._local.WindowsPath",
 })
+
+
+# A protocol-2 pickle stores a set of strings as builtins.set([...]), and plain
+# names are what such sets hold: PEFT pickles a LoraConfig inside torch.save
+# checkpoints, and its target_modules arrives as set(['q_proj', 'k_proj', ...]).
+# Names only: free text (spaces, quotes, call syntax, paths) handed to a set is
+# still the anomaly the check below exists for.
+_PICKLE_NAME_SET_CALLABLES: frozenset[str] = frozenset({
+    "builtins.set", "builtins.frozenset", "__builtin__.set", "__builtin__.frozenset",
+})
+_PICKLE_PLAIN_NAME_MAX = 128  # a module path is tens of characters; a long name is encoded data
+_PICKLE_PLAIN_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*")
 
 
 def _allowed_call_has_anomalous_string(ref: str, call: PickleResolvedCall | None) -> str | None:
@@ -1772,6 +2033,10 @@ def _allowed_call_has_anomalous_string(ref: str, call: PickleResolvedCall | None
         if text
     ]
     if not texts:
+        return None
+    if ref in _PICKLE_NAME_SET_CALLABLES and all(
+        len(t) <= _PICKLE_PLAIN_NAME_MAX and _PICKLE_PLAIN_NAME_RE.fullmatch(t) for t in texts
+    ):
         return None
     longest = max(texts, key=len)
     return (
@@ -1863,7 +2128,7 @@ def _pickle_source_denied_target(text: str) -> str | None:
     return None
 
 
-def _iter_pickle_arg_values(value: Any, _seen: set[int] | None = None):
+def _iter_pickle_arg_values(value: Any, _seen: set[int] | None = None, skip_vocabulary: bool = False):
     """Yield every scalar nested anywhere inside a resolved argument value.
 
     Recurses over container depth an attacker controls (nested TUPLE1 opcodes),
@@ -1888,12 +2153,15 @@ def _iter_pickle_arg_values(value: Any, _seen: set[int] | None = None):
             return
         _seen.add(marker)
     if isinstance(value, (tuple, list, set, frozenset)):
+        if (skip_vocabulary and len(value) >= _PICKLE_VOCABULARY_MIN_ITEMS
+                and all(isinstance(item, str) for item in value)):
+            return
         for item in value:
-            yield from _iter_pickle_arg_values(item, _seen)
+            yield from _iter_pickle_arg_values(item, _seen, skip_vocabulary)
     elif isinstance(value, dict):
         for key, item in value.items():
-            yield from _iter_pickle_arg_values(key, _seen)
-            yield from _iter_pickle_arg_values(item, _seen)
+            yield from _iter_pickle_arg_values(key, _seen, skip_vocabulary)
+            yield from _iter_pickle_arg_values(item, _seen, skip_vocabulary)
     else:
         yield value
 
@@ -1988,6 +2256,11 @@ def _nested_pickle_globals(blob: bytes) -> list[str] | None:
     return sorted(names) or None
 
 
+# Returned in place of evidence when a nested pickle's own walk ran out of
+# budget; _scan_pickle reports it as a coverage gap, never as a detection.
+NESTED_PICKLE_UNREAD = "<nested pickle not read to the end: opcode budget>"
+
+
 def _nested_pickle_evidence(blob: bytes) -> list[str]:
     """Evidence from one pickle stream carried inside a bytes literal.
 
@@ -2006,10 +2279,10 @@ def _nested_pickle_evidence(blob: bytes) -> list[str]:
     if bytes(blob[:1]) not in _NESTED_PICKLE_OPENERS:
         return []
     try:
-        names, calls, _memo = _resolve_pickle_globals(bytes(blob))
+        names, calls, memo = _resolve_pickle_globals(bytes(blob))
     except Exception:                                    # noqa: BLE001
         return []
-    evidence: list[str] = []
+    evidence: list[str] = [NESTED_PICKLE_UNREAD] if memo.walk_budget_exceeded else []
     for name in names:
         if _classify_pickle_global(name) == "denied":
             evidence.append(name)
@@ -2052,7 +2325,7 @@ def _embedded_pickle_denied_globals(data: bytes, depth: int = 0) -> list[str]:
     # unparseable stream still yields nothing, because the exception aborts
     # the same loop the old list() fed.
     try:
-        for op, arg, _pos in pickletools.genops(io.BytesIO(data)):
+        for op, arg, _pos in genops(io.BytesIO(data)):
             # BYTEARRAY8 carries a pickle just as the BINBYTES family does;
             # genops yields it as a bytearray, so normalise to bytes below.
             if op.name not in (
@@ -2065,9 +2338,28 @@ def _embedded_pickle_denied_globals(data: bytes, depth: int = 0) -> list[str]:
             # it, bounded, so a payload buried two levels down is still read.
             if depth < _EMBEDDED_PICKLE_MAX_DEPTH:
                 found.extend(_embedded_pickle_denied_globals(inner, depth + 1))
+    except _PickleWalkBudgetExceeded:
+        pass  # keep what was found before the budget ran out
     except Exception:                                    # noqa: BLE001
         return []
     return sorted(set(found))
+
+
+def _codecs_encode_as_bytes(call: PickleResolvedCall) -> tuple:
+    """`_codecs.encode(text, 'latin1')` is how a protocol-2 pickle spells a bytes
+    literal. The text is the bytes decoded as latin-1, so for binary data it is
+    random characters, and the command-shape checks below match those by
+    chance (a backtick, a `;` beside a space). Hand back the real bytes, so
+    `_pickle_arg_text` applies the same printable-ASCII gate it applies to
+    every other bytes argument: binary is skipped, readable command text is not."""
+    args = call.args
+    if (call.ref == "_codecs.encode" and len(args) == 2 and isinstance(args[0], str)
+            and args[1] in ("latin1", "latin-1")):
+        try:
+            return (args[0].encode("latin1"), args[1])
+        except UnicodeEncodeError:
+            pass
+    return args
 
 
 def _triage_unknown_pickle_call(
@@ -2096,6 +2388,7 @@ def _triage_unknown_pickle_call(
     # says nothing about this call. Every other signal still applies.
     is_code_builder = call.ref in _PICKLE_CODE_OBJECT_BUILDERS
     takes_pattern = call.ref in _PICKLE_PATTERN_ARG_CALLABLES
+    takes_xml = call.ref in _PICKLE_XML_TEXT_CALLABLES
 
     if call.partial_texts:
         # Only some arguments resolved. The text signals below still apply --
@@ -2105,10 +2398,14 @@ def _triage_unknown_pickle_call(
         texts = list(call.partial_texts)
         arguments: Any = ()
     else:
-        arguments = (call.args, call.kwargs or {})
+        arguments = (_codecs_encode_as_bytes(call), call.kwargs or {})
+        binary_args = call.ref in _PICKLE_BINARY_ARG_CALLABLES
+        takes_vocabulary = call.ref in _PICKLE_DATA_CONSTRUCTORS or call.ref in _PICKLE_VOCABULARY_HOLDERS
         texts = [
             text
-            for text in (_pickle_arg_text(v) for v in _iter_pickle_arg_values(arguments))
+            for text in (_pickle_arg_text(v)
+                         for v in _iter_pickle_arg_values(arguments, skip_vocabulary=takes_vocabulary)
+                         if not (binary_args and isinstance(v, (bytes, bytearray))))
             if text is not None
         ]
 
@@ -2116,7 +2413,7 @@ def _triage_unknown_pickle_call(
         if takes_pattern:
             # The argument is a regular expression by the callable's contract.
             continue
-        if _PICKLE_ARG_URL_RE.search(text):
+        if _PICKLE_ARG_URL_RE.search(_PICKLE_XMLNS_ATTR_RE.sub("", text) if takes_xml else text):
             return (Severity.HIGH, "invoked with a URL argument")
         if _PICKLE_ARG_SHELL_RE.search(text) or (text.startswith("/") and " " in text.strip()):
             return (Severity.HIGH, "invoked with a shell-command-shaped argument")
@@ -2125,7 +2422,14 @@ def _triage_unknown_pickle_call(
         return (Severity.HIGH, "invoked with a network endpoint (host, port) argument")
 
 
-    for text in texts:
+    # Container constructors take words as data: there only a dotted name
+    # ('os.system') is read as a resolver target, not a bare word that also
+    # names a module ('nt' as a Counter key is Windows' os module).
+    name_texts = texts
+    if call.ref in _PICKLE_DATA_CONSTRUCTORS:
+        name_texts = [t for t in name_texts if "." in t]
+
+    for text in name_texts:
         # A literal string that *names* something denied, handed to some other
         # callable. This is dynamic resolution in its general form, and the
         # check needs no list of its own: it re-runs the existing
@@ -2140,6 +2444,15 @@ def _triage_unknown_pickle_call(
         # the *target* is not. Keying on the target rather than the resolver is
         # what stops this being a list-maintenance race.
         if _classify_pickle_global(text) == "denied" or _is_denied_pickle_module(text):
+            if call.ref in _PICKLE_MODULE_IMPORTERS:
+                # Importing os (or another denied module) by name inside a model
+                # file has no ordinary reason; it is the first step of every
+                # methodcaller/getattr chain that reaches os.system without naming it.
+                return (
+                    Severity.CRITICAL,
+                    f"imports {text!r} by name, which this scanner denies: the first step "
+                    f"of a chain that reaches its callables without naming them",
+                )
             return (
                 Severity.HIGH,
                 f"is invoked with {text!r}, which names a callable this scanner denies -- "
@@ -2217,9 +2530,10 @@ def _triage_unknown_pickle_call(
 
     for text in texts:
         if (_PICKLE_ARG_PATH_RE.search(text) and not is_code_builder
-                and call.ref not in _PICKLE_PATH_CONSTRUCTORS):
+                and call.ref not in _PICKLE_PATH_CONSTRUCTORS
+                and call.ref not in _PICKLE_DATA_CONSTRUCTORS):  # a '/' Counter key is a word
             # Weak on its own -- `pathlib.PurePosixPath('/home/u/model.bin')`
-            # looks identical to `linecache.getline('/etc/passwd', 1)` at the
+            # looks identical to `linecache.getline` reading a system credential file at the
             # opcode level, and a file read is not code execution either way.
             # LOW is enough to clear the INFO tier that gets suppressed
             # wholesale without overstating what the evidence shows.

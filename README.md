@@ -2,14 +2,22 @@
 
 <!-- mcp-name: io.github.hedgerow-dev/hayward -->
 
-**Security scanner for machine-learning model files.** Know whether a
-checkpoint will run code on your machine, before you load it.
+**Scan a pickle or PyTorch model file before you load it.**
+
+Hayward is an open-source (MIT) static security scanner for machine-learning model files.
+It reads .pt, .pkl and .bin files without running them, and tells you whether loading a checkpoint would run code.
+It also reads joblib, GGUF, SafeTensors, ONNX and Keras files, plus Hugging Face `config.json`.
 
 ![License MIT](https://img.shields.io/badge/license-MIT-013D5A?style=flat-square&labelColor=013D5A)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-013D5A?style=flat-square&labelColor=013D5A)
-![Rules 47](https://img.shields.io/badge/rules-47-013D5A?style=flat-square&labelColor=013D5A)
+![Rules 53](https://img.shields.io/badge/rules-53-013D5A?style=flat-square&labelColor=013D5A)
 ![Dependencies 1](https://img.shields.io/badge/dependencies-1-708C69?style=flat-square&labelColor=013D5A)
-![No outbound calls](https://img.shields.io/badge/outbound_calls-none-F4A25B?style=flat-square&labelColor=013D5A)
+![Scan makes no outbound calls](https://img.shields.io/badge/scan_outbound_calls-none-F4A25B?style=flat-square&labelColor=013D5A)
+[![GitHub Marketplace](https://img.shields.io/badge/marketplace-hayward_model_scan-013D5A?style=flat-square&labelColor=013D5A&logo=github)](https://github.com/marketplace/actions/hayward-model-scan)
+
+## Check a .pt or .pkl file before torch.load
+
+Needs Python 3.10 or newer. `hayward scan` makes no network calls.
 
 ```bash
 pip install hayward
@@ -24,9 +32,30 @@ CRITICAL MFV-PICKLE-001  checkpoints/model.pt
 1 finding(s): 1 critical
 ```
 
+Do not load a file that comes back CRITICAL. A clean report means Hayward read the file and recognised nothing dangerous. It does not mean the model is safe.
+
+## Hayward vs ModelAudit, ModelScan, picklescan and fickling
+
+We build Hayward and wrote the benchmark harness, so every number here is self-measured. We also wrote 26 of the attacks. This is base installs on one corpus, not a like-for-like accuracy ranking.
+
+| Scanner (version tested) | Files with a verdict, of 248 | Benign files blocked at default gate | PickleCloak exploits blocked, of 57 | PickleCloak chains blocked, of 97 |
+|---|---|---|---|---|
+| Hayward 1.16.1 | 248 | 0 of 222 | 46 | 56 |
+| ModelAudit 0.2.54 | 248 | 90 of 222 | 57 | 97 |
+| ModelScan 0.8.8 | 93 | 0 of 80 | 0 | 0 |
+| picklescan 1.0.5 | 216 | 1 of 192 | 27 | 41 |
+| fickling 0.1.13 | 111 | 90 of 94 | 57 | 97 |
+
+Where rivals win: ModelAudit and fickling block every PickleCloak file. They also block 41% and 96% of the benign files they read.
+Where Hayward misses: its default gate (HIGH or CRITICAL) let through 11 of 57 exploits and 41 of 97 chains. With `--fail-on low` it blocks 51 and 91, and still blocks no benign file in this set.
+Hayward was measured on 1.16.1. Current PyPI is 1.19.0. Full method, per-file results and limits: [Clean, or Just Not Alarmed?](https://hedgerow.dev/blog/clean-or-just-not-alarmed-full)
+
 Or [try it in your browser](https://huggingface.co/spaces/hedgerow-dev/hayward).
-Same scanner, compiled to WebAssembly. Drop a checkpoint on the page and it
-stays on your machine.
+Paste a Hub repo id and the Space scans it server-side, reading only the bytes
+that can run code, not the weights. Or drop a checkpoint on the page: the same
+scanner runs in WebAssembly and the file stays on your machine.
+
+Follow [@Hedgerowdotdev](https://x.com/Hedgerowdotdev) on X for releases and research.
 
 ## Guard the load itself
 
@@ -36,11 +65,16 @@ A scan checks a file before you load it. The guard checks it while you do:
 import hayward.guard  # pickle.load, joblib.load, numpy.load and torch.load now refuse dangerous calls
 ```
 
+It also stops `from_pretrained(..., trust_remote_code=True)` from running a
+repo's own Python code, unless you name the repo with
+`hayward.guard.install(remote_code=["org/name"])`.
+
 Each load is scanned first, then every function the file asks for is checked
 before it runs. The default mode raises the bar but is not a sandbox. For
 files you do not trust, `hayward.guard.install(strict=True)` refuses anything
-not on the known-safe list. The [usage guide](docs/usage.md#load-guard) lists
-what it does not cover.
+not on the known-safe list. With `hayward.guard.install(verified="strict")`, a
+file loads only if the signed verdict log vouches for its exact bytes. The
+[usage guide](docs/usage.md#load-guard) lists what it does not cover.
 
 ## Let your coding agent check first
 
@@ -86,7 +120,7 @@ arguments they were handed, not by their name. A URL, a shell command, a host
 and port. That is what generalises past the deny list.
 
 **It installs anywhere.** One dependency, no model framework, no native
-extensions, no network. Python 3.10 and up.
+extensions, and `hayward scan` makes no network calls. Python 3.10 and up.
 
 **It fits a build.** Documented exit codes, JSON output, a threshold you set.
 
@@ -113,6 +147,19 @@ hayward scan ./models -f html -o report.html   # shareable report
 hayward-gui                                    # desktop window
 ```
 
+Before you download from the Hub, or to keep a record of what you checked:
+
+```bash
+hayward hub org/name                           # scan a Hub repo, no full download
+hayward lock org/name -o hayward.lock.json     # pin the commit and every file hash
+hayward verify org/name                        # check the signed published verdict
+hayward scan ./models --receipt receipt.intoto.json   # write a scan receipt
+hayward explain model.pt                       # show what a pickle would do
+```
+
+These use the network where they name a repo; `hayward scan` itself never
+does. The [usage guide](docs/usage.md#scan-a-hub-repo) covers each one.
+
 ```python
 from hayward import ModelFileScanner
 findings = ModelFileScanner().scan_directory(Path("models"))
@@ -133,7 +180,8 @@ scanning:
     fail-on: high
 ```
 
-See the [GitHub Action guide](docs/github-action.md).
+See the [GitHub Action guide](docs/github-action.md), or the
+[listing on GitHub Marketplace](https://github.com/marketplace/actions/hayward-model-scan).
 
 ## What a clean result means
 
@@ -145,7 +193,7 @@ could not get into.
 ## Documentation
 
 - [Usage](docs/usage.md): CLI reference, exit codes, CI, pre-commit, the GUI, the MCP server, the Python API, the load guard
-- [Rules](docs/rules.md): all 47 rules with severities and CWE mappings
+- [Rules](docs/rules.md): all 53 rules with severities and CWE mappings
 - [Coverage](docs/coverage.md): what it does when it cannot read a file, and why that is a finding
 - [How it works](docs/how-it-works.md): how it reads pickle without running it, and how unknown callables are judged by their arguments
 - [GitHub Action](docs/github-action.md): run the scan in CI and upload SARIF to code scanning

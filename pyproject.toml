@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "hayward"
 dynamic = ["version"]
-description = "Security scanner for machine-learning model files: detects code execution in pickle, GGUF, ONNX, Keras and other checkpoints"
+description = "Scan pickle and PyTorch model files (.pt, .pkl, .bin) for code execution before you torch.load them. Offline."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -14,6 +14,10 @@ keywords = [
     "security", "security-scanner", "vulnerability-scanner",
     "machine-learning", "mlsecops", "ai-security",
     "pickle", "deserialization", "supply-chain", "malware-detection",
+    "model-scanner", "pickle-scanner", "model-security", "ml-security",
+    "huggingface", "pytorch", "safetensors", "gguf", "onnx", "keras",
+    "torch-load", "arbitrary-code-execution",
+    "pytorch-model-scanner", "model-file-scanner", "supply-chain-security",
 ]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -45,6 +49,10 @@ dev = [
 # `hayward mcp`: the official MCP Python SDK (MIT). Optional, so the core
 # install keeps its single dependency.
 mcp = ["mcp>=2.3,<3"]
+# `hayward receipt sign` and signed `receipt verify`: sigstore-python
+# (Apache-2.0; its dependencies are Apache-2.0, MIT or BSD). Optional for the
+# same reason.
+sign = ["sigstore>=4.5,<5"]
 
 [project.urls]
 Homepage = "https://github.com/hedgerow-dev/hayward"

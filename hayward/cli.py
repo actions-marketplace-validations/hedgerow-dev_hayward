@@ -17,6 +17,7 @@ is the one case where a passing build tells you nothing.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -63,9 +64,12 @@ def _colour_enabled(args: argparse.Namespace, stream: TextIO) -> bool:
     return stream.isatty()
 
 
-def _render_text(findings: list[Finding], root: Path | None, colour: bool) -> str:
+def _render_text(
+    findings: list[Finding], root: Path | None, colour: bool, label: str | None = None,
+) -> str:
     if not findings:
-        return f"No findings in {root}" if root is not None else "No findings"
+        shown = label or root
+        return f"No findings in {shown}" if shown is not None else "No findings"
 
     lines: list[str] = []
     for finding in sorted(findings, key=lambda f: (f.severity_order, f.file_path)):
@@ -271,7 +275,31 @@ def _run_scan(
     return findings
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, label: str | None = None) -> int:
+    """`label` names the target in the report when it is a temp folder (hayward hub)."""
+    args_list = sys.argv[1:] if argv is None else argv
+    if args_list[:1] == ["hub"]:
+        # Uses the network (so does creating a lock). Handled before argparse so its own
+        # flags and every `scan` flag can follow the repo id.
+        from .hub import main as hub_main
+
+        return hub_main(args_list[1:])
+    if args_list[:1] == ["verify"]:
+        # Uses the network: the Hub API and the verdict service.
+        from .verify import main as verify_main
+
+        return verify_main(args_list[1:])
+    if args_list[:1] == ["receipt"]:
+        from .receipt import main as receipt_main
+
+        return receipt_main(args_list[1:])
+    if args_list[:1] == ["lock"]:
+        # Uses the network to read the repo listing; --verify works offline.
+        from .lock import main as lock_main
+
+        return lock_main(args_list[1:])
+    if args_list[:1] == ["run"]:
+        return _run_guarded(args_list[1:])
     parser = argparse.ArgumentParser(
         prog="hayward",
         description=(
@@ -328,6 +356,17 @@ def main(argv: list[str] | None = None) -> int:
              "in-toto/SLSA). Detection only, not cryptographic verification",
     )
     scan.add_argument(
+        "--check-weight-values", action="store_true",
+        help="also read every BF16/F32 SafeTensors weight and report values at or "
+             "above 2^100, the amplifier of a Weight2Shell-style backdoor "
+             "(MFV-ST-007). Slower: reads whole files",
+    )
+    scan.add_argument(
+        "--no-skip-dirs", action="store_true",
+        help="walk every folder, including the ones a project scan skips "
+             "(venv/, build/, dist/, site-packages/, ...). `hayward hub` always sets it",
+    )
+    scan.add_argument(
         "--exclude", action="append", metavar="PATTERN",
         help="glob pattern (fnmatch) matched against each file's path as "
              "walked (relative to the scan root) and against any path "
@@ -355,6 +394,11 @@ def main(argv: list[str] | None = None) -> int:
              "unchanged since the cache was written",
     )
     scan.add_argument(
+        "--receipt", type=Path, metavar="FILE",
+        help="also write an unsigned in-toto scan receipt: each file's hash and "
+             "what the scanner found, before --policy and --allowlist",
+    )
+    scan.add_argument(
         "--progress", action="store_true",
         help="write a running scanned N/total counter to stderr",
     )
@@ -368,8 +412,24 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     sub.add_parser("mcp", help="run a stdio MCP server for coding agents")
+    sub.add_parser("hub", help="fetch and scan a Hugging Face Hub repo (uses the network)")
+    sub.add_parser("lock", help="pin a Hub repo's files for loading, or --verify a snapshot against a lock")
+    explain = sub.add_parser(
+        "explain", help="show what a pickle-based file would do, as readable lines (nothing is run)")
+    explain.add_argument("path", type=Path, help="a pickle, a zip checkpoint, or an old tar checkpoint")
+    explain.add_argument("--all", action="store_true", help="also show calls to known-safe functions")
 
     args = parser.parse_args(argv)
+
+    if args.command == "explain":
+        from .explain import explain_file
+
+        try:
+            print(explain_file(args.path, show_all=args.all))
+        except OSError as exc:
+            print(f"hayward explain: {exc}", file=sys.stderr)
+            return 2
+        return 0
 
     if args.command == "mcp":
         # The SDK is an optional extra, so it is imported here and nowhere
@@ -391,7 +451,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     scanner = ModelFileScanner()
+    if args.no_skip_dirs:
+        scanner.skip_dirs = frozenset()
     scanner.check_signatures = args.check_signatures
+    scanner.check_weight_values = args.check_weight_values
     if args.max_size is not None:
         # Setting the instance attribute shadows the class constant for this
         # run, and the value is carried to worker processes via _ScanConfig.
@@ -415,12 +478,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cache is not None:
         # Namespace the cache by the config that changes a file's verdict.
         # ScanCache already keys on file bytes plus the package version, but
-        # --check-signatures adds sibling-dependent findings and --max-size
-        # changes what counts as oversized, and neither is in the file's bytes.
+        # --check-signatures adds sibling-dependent findings, --check-weight-values
+        # adds MFV-ST-007 and --max-size changes what counts as oversized, and
+        # none of them is in the file's bytes.
         # Folding them into the version tag means a run with different flags
         # misses a cache written under another setting instead of trusting it.
         tag = (
             f"{__version__}|sig={int(args.check_signatures)}"
+            f"|wv={int(args.check_weight_values)}"
             f"|max={scanner.MAX_SCAN_BYTES}"
         )
         # load() tolerates a missing or corrupt file (or a tag mismatch) by
@@ -439,6 +504,26 @@ def main(argv: list[str] | None = None) -> int:
         # indistinguishable from that.
         print(f"hayward: scan crashed: {exc}", file=sys.stderr)
         return 2
+
+    if args.receipt is not None:
+        # Written from the scanner's own findings, before --policy and
+        # --allowlist: the receipt is evidence, not an acceptance decision.
+        if root is None:
+            print("hayward: --receipt needs targets under one common directory", file=sys.stderr)
+            return 2
+        from hayward.receipt import build as build_receipt
+
+        files = _collect_files(targets, scanner, args.exclude, root)
+        settings = {"check_signatures": args.check_signatures,
+                    "check_weight_values": args.check_weight_values,
+                    "max_scan_bytes": scanner.MAX_SCAN_BYTES}
+        try:
+            args.receipt.write_text(
+                json.dumps(build_receipt(files, root, findings, settings), indent=1) + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(f"hayward: receipt: {exc}", file=sys.stderr)
+            return 2
 
     if cache is not None:
         # A save failure is a persistence problem, not a scan problem: warn but
@@ -492,10 +577,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.format == "text" and not args.output:
-        print(_render_text(findings, root, colour=_colour_enabled(args, sys.stdout)))
+        print(_render_text(findings, root, colour=_colour_enabled(args, sys.stdout), label=label))
     else:
         if args.format == "text":
-            report = _render_text(findings, root, colour=False)
+            report = _render_text(findings, root, colour=False, label=label)
         else:
             report = render(args.format, findings, root, __version__)
         if args.output:
@@ -519,6 +604,73 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_on_coverage and any(is_coverage_gap(f) for f in gate_findings):
         return 1
     return 0
+
+
+def _run_guarded(argv: list[str]) -> int:
+    """Run a command with hayward.guard injected via a temporary sitecustomize.py."""
+    import os
+    import subprocess
+    import tempfile
+
+    parser = argparse.ArgumentParser(
+        prog="hayward run",
+        description="Run a command with hayward.guard active and no edits to target code.",
+    )
+    parser.add_argument("--mode", choices=("block", "warn"), default="block")
+    parser.add_argument("--fail-on", choices=tuple(_THRESHOLDS), default="high")
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument(
+        "--vet-remote-code",
+        action="store_true",
+        help="vet unallowlisted trust_remote_code files with Buckthorn before exec",
+    )
+    parser.add_argument(
+        "--remote-code",
+        action="append",
+        default=[],
+        metavar="REPO",
+        help="allow trust_remote_code from this repo id (may be repeated)",
+    )
+    if "--" in argv:
+        split = argv.index("--")
+        flag_args, cmd = argv[:split], argv[split + 1 :]
+    else:
+        flag_args, cmd = argv, []
+    args = parser.parse_args(flag_args)
+    if not cmd:
+        print("hayward run: missing command after --", file=sys.stderr)
+        return 2
+    site_code = (
+        "import importlib.util, os, sys\n"
+        "_self_dir = os.path.dirname(os.path.abspath(__file__))\n"
+        "import hayward.guard  # noqa: F401\n"
+        "_orig = list(sys.path)\n"
+        "try:\n"
+        "    sys.path = [p for p in _orig if os.path.abspath(p or '.') != _self_dir]\n"
+        "    _spec = importlib.util.find_spec('sitecustomize')\n"
+        "    if _spec and _spec.origin and os.path.dirname(os.path.abspath(_spec.origin)) != _self_dir:\n"
+        "        _mod = importlib.util.module_from_spec(_spec)\n"
+        "        _spec.loader.exec_module(_mod)\n"
+        "finally:\n"
+        "    sys.path = _orig\n"
+    )
+    env = os.environ.copy()
+    env["HAYWARD_GUARD"] = "on"
+    env["HAYWARD_GUARD_MODE"] = args.mode
+    env["HAYWARD_GUARD_FAIL_ON"] = args.fail_on
+    env["HAYWARD_GUARD_STRICT"] = "1" if args.strict else "0"
+    env["HAYWARD_GUARD_VET_REMOTE_CODE"] = "1" if args.vet_remote_code else "0"
+    env["HAYWARD_GUARD_REMOTE_CODE"] = ",".join(args.remote_code)
+    with tempfile.TemporaryDirectory(prefix="hayward-run-") as tmp_dir:
+        (Path(tmp_dir) / "sitecustomize.py").write_text(site_code, encoding="utf-8")
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{tmp_dir}{os.pathsep}{existing}" if existing else tmp_dir
+        try:
+            proc = subprocess.run(cmd, env=env, shell=False)  # noqa: S603
+        except OSError as exc:
+            print(f"hayward run: could not execute {cmd[0]}: {exc}", file=sys.stderr)
+            return 2
+        return proc.returncode
 
 
 if __name__ == "__main__":

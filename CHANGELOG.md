@@ -4,6 +4,534 @@ Notable changes, newest first. Versions follow [semantic versioning](https://sem
 Rule identifiers are part of the public interface and will not be renamed
 within a major version.
 
+## 1.20.0 (2026-12-25)
+
+### Added
+
+- `ModelFileScanner.scan_bytes(filename, data, *, total_size=None)`: in-memory
+  scanning with zero temp-path leakage in `Finding.file_path`. Supports
+  SafeTensors, Jinja templates, JSON configs, and Git LFS pointers (`MFV-LFS-001`)
+  without touching disk.
+- Streaming SafeTensors header validation: when `total_size > len(data)`,
+  `.safetensors` validates header and layout arithmetic against `total_size`
+  while other formats fail closed with `MFV-SKIP-001`.
+- `hayward run -- <command>`: runs a command with `hayward.guard` injected via
+  a temporary `sitecustomize.py` (chaining any existing `sitecustomize`) and no
+  edits to target code, configured through `HAYWARD_GUARD_*` env vars.
+- Buckthorn remote-code bridge (`vet_remote_code=True` / `--vet-remote-code`):
+  statically vets unallowlisted `transformers_modules` Python files via
+  `buckthorn.hf.scan_code_bytes`, failing closed as `MFV-HF-002` when flagged,
+  unverified, or when Buckthorn is missing.
+
+## 1.19.0 (2026-12-02)
+
+### Added
+
+- `--check-weight-values` (opt-in): reads every BF16/F32 SafeTensors weight and
+  reports values at or above 2^100 as `MFV-ST-007` HIGH. That is the amplifier of
+  a Weight2Shell-style backdoor (CertiK, November 2026), where subnormal weights
+  make the same file act differently on Apple and NVIDIA hardware. Off by default
+  because it reads whole files; standard library only. Before building it we
+  scanned 91 real Hugging Face models: none came near the threshold (largest
+  value 1e9), while subnormals alone appeared in one real fp32 model, so they are
+  reported as detail, not as the trigger. Receipts record the setting, and a
+  file over the scan cap is marked as `header and BF16/F32 values` read.
+- The weight value check is also available as the MCP tool's
+  `check_weight_values` argument, and through `hayward hub`, which names any
+  `.safetensors` file it read by header only as not value-checked.
+
+## 1.18.3 (2026-11-26)
+
+### Fixed
+
+- PNG metadata kept by PIL (`PIL.PngImagePlugin.iTXt`, a `str` subclass) is
+  now treated as data. XMP metadata declares its namespaces by URL, which read
+  as network access (`MFV-PICKLE-005` HIGH on a real Hub checkpoint). Only the
+  `xmlns="..."` declarations are set aside: any other URL, a shell command or a
+  denied name in the text is still flagged.
+- A joblib file written by joblib 1.1 or older whose first array starts with
+  bytes that read as a memo write (a Keras model stored as a uint8 array) no
+  longer gives `MFV-PICKLE-007` HIGH. Those files have no padding before the
+  array, so `pickle.load`'s reading runs into the array and stops there; the
+  memo is now judged on the reading `joblib.load` does. Globals and calls are
+  still taken from both readings.
+- `bytearray(b'...')` is treated like `bytes(...)`: XGBoost keeps a model's
+  JSON config in one (`MFV-PICKLE-006` MEDIUM on an autotrain model). A
+  command or a denied name inside it is still flagged.
+
+### Security
+
+- `hayward receipt verify` now walks every folder. It skipped the ones a
+  project scan skips (`build/`, `venv/`, `dist/`, ...), so a model file added
+  there after the receipt was written was not reported.
+
+## 1.18.2 (2026-11-23)
+
+### Fixed
+
+- Three more false alarms from the full-read pass of the Hub sweep:
+  - A zip member that was picked only because it opens like a protocol-0
+    pickle, and breaks before fetching any callable, is no longer scanned as a
+    pickle. A webpack JavaScript file inside a zipped wheel opens with "(" and
+    gave `MFV-PICKLE-002` on "exec(". The tar walk already did this.
+  - Shell operators count only next to a space, tab or newline, which is what a
+    shell splits on. ";\x1e" in a Python 2 numpy scalar's raw bytes is not one.
+  - A command between backticks is plain ASCII. A tokenizer suffix rule that
+    lists quote marks, backtick included, is not command substitution.
+
+## 1.18.1 (2026-11-22)
+
+### Fixed
+
+- Two false alarms from the torch zip sweep of the Hub (November 2026):
+  - joblib files: the memo-gap check (`MFV-PICKLE-007`) is judged on the
+    reading joblib.load does when every array was read. The other reading
+    walks raw array bytes as opcodes, and an array that happens to hold a
+    memo write past a PROTO byte pair looked like a splice. Globals are still
+    taken from both readings.
+  - A backtick pair counts as command substitution only around something that
+    starts like a command (a name, a path or a variable). Printable raw bytes
+    such as "`@`" in a float array no longer read as a shell line.
+- A torch zip whose pickle member is over the 200 MB member limit but stored
+  uncompressed (as torch.save writes it) is no longer called a possible zip
+  bomb (`MFV-PICKLE-003`, HIGH). Its first 200 MB are scanned and the rest is
+  reported as not verified (`MFV-SKIP-002`). A compressed member past the
+  limit is still `MFV-PICKLE-003`. In the sweep's full-read pass, this was
+  409 of the 414 HIGHs.
+
+## 1.18.0 (2026-11-20)
+
+### Changed
+
+- Scanner-evasion gadgets found on the Hub are now CRITICAL. Before, they came
+  out HIGH, and four came out INFO when the payload did not look like a shell
+  command. Denied by name: `code.InteractiveInterpreter`/`InteractiveConsole`,
+  `codeop.compile_command`, `trace.Trace`, `mailcap.findmatch`,
+  `atexit.register`, `copyreg.add_extension`, `inspect.get_annotations`, and
+  the whole of `logging.config` (dictConfig builds any class it is given) and
+  `torch.hub`. `importlib.import_module` handed a denied module (`os`,
+  `subprocess`, ...) is now `MFV-PICKLE-005` at CRITICAL, which catches the
+  `operator.methodcaller("system", ...)(import_module("os"))` family without
+  denying `methodcaller` itself.
+
+### Fixed
+
+- Fewer false alarms on real Hub models (measured on the November 2026 sweep:
+  of 96 verified false HIGHs, 85 are no longer flagged; all 324 verified
+  attacks, tests and gadgets are still flagged):
+  - numpy scalars: the raw bytes of `scalar(dtype, bytes)` are its value, not
+    text (a string argument is still checked).
+  - A backtick counts as shell only as command substitution with content, so
+    the Penn Treebank tag "``" (spaCy) and stray backticks in binary values no
+    longer read as commands.
+  - `regex._regex.compile` (GPT-2/Whisper tokenizers) takes a pattern, like
+    `re.compile`.
+  - Long string lists (100 or more, such as spaCy's StringStore) are
+    vocabularies; URLs in them are corpus text.
+  - Container constructors (`Counter`, `OrderedDict`, `set`, ...) take words as
+    data: a bare word that names a denied module (`'nt'`) or a `'/'` key is no
+    longer a resolver target or a path. Dotted names (`'os.system'`), URLs and
+    commands handed to them are still reported.
+- `hayward hub` scanned no model file inside a folder named like a project's
+  dependency or build tree (`build/`, `dist/`, `env/`, `vendor/`,
+  `third_party/`, `bundle/` and the rest of the project skip list), and said
+  nothing about it, so a payload there gave a clean result. Hub scans now walk
+  every folder. Local scans still skip those folders by default; the new
+  `--no-skip-dirs` walks them too, and `ModelFileScanner.discover_files` takes
+  `skip_dirs`.
+
+## 1.17.0 (2026-11-16)
+
+### Added
+
+- `MFV-HF-005` (and `MFV-GGUF-006` for GGUF): a chat template that writes a
+  shell command into the conversation, such as a download piped into a shell
+  or a fake tool call that runs one. Nothing runs on load, so the code-execution
+  checks stay quiet, but an agent that runs the model's tool calls can be led
+  to run it. Matched on the text the template renders: prose, and string
+  literals with escapes decoded. No popular template tried was flagged. A
+  command assembled from a variable set elsewhere is not caught.
+
+## 1.16.1 (2026-11-05)
+
+### Fixed
+
+- `MFV-PICKLE-006` (MEDIUM) no longer fires on a set of plain names. A
+  protocol-2 pickle stores a set of strings as `builtins.set([...])`, and PEFT
+  pickles a `LoraConfig` inside `torch.save` checkpoints whose
+  `target_modules` is such a set (`'q_proj'`, `'k_proj'`, ...), so LoRA
+  checkpoints on the Hub were reported. Free text handed to a set (spaces,
+  quotes, call syntax, paths, or a name past 128 characters) is still reported.
+- `MFV-PICKLE-006` checks every call to an allow-listed callable, not only the
+  first. A clean first call (`OrderedDict()`) hid a later one handed free text
+  (`OrderedDict('ls -la')`).
+
+## 1.16.0 (2026-11-03)
+
+### Changed
+
+- A checkpoint past the 200 MB member limit inside an uncompressed outer layer
+  is now read in place instead of being reported as not verified: a `.nemo`
+  (NeMo writes an uncompressed tar) or a `.mar` built with
+  `--archive-format zip-store`. The nested zip is opened where it sits, so
+  seeking to its index costs a disk read, not a copy; a 1.5 GB `.nemo` scans in
+  well under a second. A compressed outer layer (a gzip tar, the default
+  deflated `.mar`) would inflate again on every seek, so those stay
+  `not_verified`.
+
+## 1.15.0 (2026-11-03)
+
+### Added
+
+- Pickle findings that already call a file dangerous (`MFV-PICKLE-001`, `-005`
+  and `-006` at MEDIUM or above) carry one line from `hayward explain` in
+  `metadata["what_it_does"]`, also added to the message: the call a chain
+  reaches, such as the command behind `__import__('subprocess')`. It uses the
+  same allow and deny lists as `explain`, and benign files never pay for it.
+- `hayward lock` pins custom code from another repo: when every
+  `other/repo--module.Class` reference names one repo and this repo has no code
+  of its own, the lock records that repo's commit and code files in
+  `dependencies` and the `code_revision` to load it with in `load_with`, and can
+  reach `complete`. Code from several repos stays unresolved, as does an
+  adapter's base model, now with the reason: transformers loads the base at the
+  revision passed for the adapter.
+- `hayward lock` reads the older list-shaped `auto_map` in
+  `tokenizer_config.json`, which it used to skip, so a lock could say `complete`
+  while AutoTokenizer loaded unpinned code. An `auto_map` of any other shape
+  now marks the lock `needs_review`.
+
+### Fixed
+
+- A container member past the 200 MB member limit is no longer skipped
+  silently. A `.mar` holding a large checkpoint, a `.nemo` or other tar holding
+  one, and an `.npz` holding a padded object array each scanned clean with a
+  payload inside; a few hundred bytes of compressed padding was enough. Such a
+  member is now reported as `MFV-SKIP-002` (not verified), and its start is
+  still scanned when a loader reads it from the start (a pickle, an object
+  `.npy`). A large real `.nemo` or `.mar` is therefore `not_verified` instead
+  of `clean`; its weights pickle was never read before either. The same holds
+  behind a lied "encrypted" flag, and for an `.npz` past the 500 MB file cap,
+  whose object arrays were not read at all.
+- Two caps on the work one file can cause, each reported as not verified
+  rather than read in silence. Every pickle opcode walk stops after 10 million
+  opcodes (`MFV-SKIP-003`, `pickle_walk_budget`); a 7 KB checkpoint that
+  inflated to 95 million no-op opcodes took 95 seconds to scan and now takes a
+  few. A zip checkpoint stops reading members once they have decompressed past
+  2 GB in total, nested archives included (`MFV-SKIP-002`,
+  `file_read_budget`); 40 small members that each inflated to just under the
+  member cap took over a minute.
+- A pickle call with an integer argument past Python's 4,300-digit text limit
+  made the scan fail on Python 3.10 to 3.12, whose `reprlib` does not catch
+  that error, so an `os.system` payload was reported only as "scan failed"
+  (`MFV-SKIP-003`, LOW) instead of `MFV-PICKLE-001` (CRITICAL).
+- A text file inside a tar is no longer scanned as a pickle just because its
+  first byte is a protocol-0 opcode. Minified JavaScript opening `(function`
+  raised `MFV-PICKLE-002` (HIGH) on its `exec(` text. A member torch.load does
+  not read by name is now skipped as a pickle when its opcode walk breaks before
+  any opcode that fetches a callable, since a loader stops there too.
+
+## 1.14.2 (2026-11-02)
+
+### Fixed
+
+- The pickle opcode walk reads `STRING`, `GLOBAL`, `INST` and `PERSID`
+  arguments the way the loaders do. On Python 3.10 and 3.11 `pickletools`
+  decoded a quoted string as ASCII, where a load with `encoding="latin1"` or
+  `"bytes"` takes any byte, and it escape-decoded `PERSID` ids on every version,
+  where the loaders do not. Either stopped the walk, so a call placed after such
+  an argument was never seen and the file could scan clean.
+
+## 1.14.1 (2026-11-02)
+
+### Fixed
+
+- The pickle opcode walk reads the numeric text arguments the way the loaders
+  do. Python 3.10 to 3.13 accept `0x`, `0o` and `0b` integers in `INT` and
+  `LONG` (and the C loader a leading-zero octal), and the C loader stops an
+  `INT`, `FLOAT`, `PUT` or `GET` argument at a NUL byte. `pickletools` stopped
+  at both, so a call placed after such an argument was never seen and the file
+  could scan clean.
+
+## 1.14.0 (2026-11-01)
+
+### Changed
+
+Two rules no longer flag files that a review of new Hub uploads found benign:
+
+- A TorchScript export is `not_verified`, not `flagged`: its graph source is now
+  the coverage rule `MFV-TORCH-003` (INFO). `MFV-TORCH-001` keeps torch.package
+  source only.
+- `MFV-ONNX-002` is MEDIUM only for an `external_data` location. A `..` path in
+  any other string is INFO.
+- An ONNX `external_data` entry with an extra protobuf field is still read, so
+  the field cannot hide its location (it was skipped before).
+
+## 1.13.0 (2026-10-31)
+
+### Added
+
+- `hayward.guard.install(verified=True)` looks the bytes each guarded loader
+  reads up in the signed verdict log by SHA-256 and warns about anything it does
+  not vouch for (every current verdict clean, no gaps). `verified="strict"`
+  refuses it. Every other check still runs. Needs `hayward[sign]`.
+
+### Fixed
+
+- `hayward verify --sha256` crashed on every published verdict: the service
+  writes each entry's scanner as a version string, and the client read it as
+  an object. It now prints the version.
+
+## 1.12.0 (2026-10-31)
+
+### Added
+
+- `hayward verify --sha256 HASH` checks one file hash against the service's
+  signed verdict log: a checkpoint under 3 days old, the shard it names, and
+  every current verdict for those bytes. It passes only if all are clean with
+  no coverage gaps (`--allow-gaps` as for a repo). No entry is not a pass.
+
+### Fixed
+
+- Two false alarms found by scanning popular Hub repos. `MFV-HF-001` and
+  `MFV-GGUF-003` no longer read `selectattr(` and `rejectattr(`, ordinary Jinja
+  filters, as the `attr` filter. `MFV-ST-006` no longer flags a single tensor
+  over 4 GB: real models ship far bigger ones (DeepSeek, 98 GB). A tensor must
+  still match its shape and dtype and fit its file.
+- A SentencePiece `tokenizer.model` is no longer read as a TensorFlow graph.
+  Both repeat one protobuf field many times, and Gemma's vocabulary holds code
+  words such as `ReadFile`, so every Gemma-family tokenizer raised
+  `MFV-TF-001`. A SentencePiece piece carries a float score; a graph node never
+  does.
+
+## 1.11.1 (2026-10-31)
+
+### Changed
+
+- `hayward hub` fetches up to 8 files at a time. A big repo is hundreds of
+  shards, each a header read, so it was spending most of its time waiting on
+  one request after another. Results are reported in the Hub's file order, and
+  a hash mismatch in any file, or Ctrl-C, stops it without waiting for the
+  files still queued.
+
+### Fixed
+
+- `hayward hub` refuses files whose names differ only by case or Unicode form
+  (`Model.pkl` and `model.pkl`). On macOS and Windows they are one file, so one
+  could replace the other before the scan and its own bytes would never be read.
+
+## 1.11.0 (2026-10-30)
+
+### Added
+
+- A SafeTensors file over the 500 MB scan cap is checked by its header (dtypes,
+  shapes, offsets, metadata: everything a loader acts on) instead of reported
+  as never scanned (`MFV-SKIP-001`). Most real models are multi-GB SafeTensors
+  files. Its tensor bytes are not searched for embedded binaries.
+- `hayward hub` reads a big `.safetensors` file's header by Range request, so a
+  15 GB model is checked in seconds instead of being NOT SCANNED.
+- `hayward verify org/name [DIR]` checks a Hub repo against the signed verdict
+  the hayward-verify service publishes for its commit: signed by the service's
+  own workflow on its schedule, under 30 days old, naming this repo and commit,
+  with hashes that match the Hub's, and, with DIR, every file matching that
+  commit. Gaps fail unless `--allow-gaps`. No published verdict is not a pass.
+  The signer is pinned by its repo's and owner's numeric GitHub ids, not only
+  by name, and a verdict's age comes from its signing certificate, not from the
+  receipt. Needs `hayward[sign]`.
+- Receipts from `hayward hub` name their source (`predicate.source`: the repo
+  and commit).
+- `hayward hub` fetches every file a directory scan would find: every `.json`
+  config (not only config.json and tokenizer_config.json), `.jinja` chat
+  templates and tokenizer data, so a hub scan covers the same files as a
+  scanned download.
+- `chat_template.jinja` (what recent transformers writes) is checked for
+  template injection (`MFV-HF-001`), and directory scans find it and the
+  tokenizer data files (`merges.txt`, `vocab.txt`, `tokenizer.model`), which are
+  checked to be what their name says.
+- `hayward verify` with a directory counts gaps only among the files you
+  downloaded.
+
+### Changed
+
+- A file whose only detection is `MFV-HF-002` (it makes transformers import
+  the repo's own Python) gets the verdict `remote_code` instead of `flagged`.
+  Many legitimate models work this way; the code is still not vouched for, and
+  `hayward verify` treats it as a gap. Severity and the `--fail-on` gate are
+  unchanged.
+
+### Fixed
+
+- `hayward hub --receipt` recorded a big checkpoint read in part under the hash
+  of the partial local copy, so the receipt could never verify against the real
+  file. A file read in part is now recorded under the Hub's own SHA-256, marked
+  `read` and `hash_source: hub`, or left out when the Hub gives no hash.
+
+## 1.10.0 (2026-10-30)
+
+### Added
+
+- Signing receipts outside GitHub (#38, phase 2). With the optional
+  `hayward[sign]` extra (sigstore-python), `hayward receipt sign` writes a
+  Sigstore bundle over the exact receipt bytes, and `hayward receipt verify`
+  checks a bundle with a required `--identity` and `--issuer` before checking
+  the files. In CI signing uses the workload identity; on a laptop it asks
+  first, since the login's email goes into Sigstore's public log. Bundles from
+  the action's `attest` input verify the same way.
+
+## 1.9.1 (2026-10-30)
+
+### Fixed
+
+- The GitHub Action's `attest: true` now signs the receipt when the scan fails
+  the build, as documented. In 1.9.0 the signing steps were skipped after a
+  failing scan, because a composite action adds `success()` to any condition
+  without a status function. Found by running the action on a real runner.
+
+## 1.9.0 (2026-10-30)
+
+### Added
+
+- Scan receipts (#38). `hayward scan --receipt FILE` writes an unsigned in-toto
+  statement: each scanned file's SHA-256, plus the Hayward version, settings,
+  and each file's verdict, rules and coverage gaps. It is taken before
+  `--policy` and `--allowlist`. `hayward receipt verify FILE DIR` checks a
+  directory against it offline. The GitHub Action gains `receipt` and
+  `attest` inputs; `attest: true` signs the receipt with `actions/attest`
+  (keyless Sigstore). A receipt is analysis evidence, not a safety
+  certificate.
+
+## 1.8.0 (2026-10-30)
+
+### Added
+
+- A verdict per file, separate from severity (#14): `flagged`, `not_verified`
+  or `clean`. JSON reports carry it as `verdicts`, and each SARIF result as
+  `properties.verdict`. `--fail-on` and `--fail-on-coverage` are unchanged.
+
+## 1.7.2 (2026-10-30)
+
+### Fixed
+
+- `MFV-GGUF-003` now checks named chat templates
+  (`tokenizer.chat_template.<name>`, for example `.tool_use`) for Jinja2
+  code-execution constructs, not just `tokenizer.chat_template`. llama.cpp can
+  select and render a named template, so a payload there was missed before.
+  The finding names the key it came from.
+- GGUF metadata is content-checked up to 64 MB, up from 10 MB. Big
+  vocabularies (Gemma 4, Qwen 3.8) run 10 to 15 MB, so every key after them was
+  left unchecked with an `MFV-GGUF-004` coverage note. In a sample of 108
+  popular GGUF files this went from 10 partly scanned files to none.
+
+## 1.7.1 (2026-10-30)
+
+### Fixed
+
+- Four kinds of legitimate GGUF file no longer raise a false alarm, found by
+  scanning a sample of popular Hub GGUF repos. `MFV-GGUF-005` accepts tensors
+  with 0 to 8 dimensions (ComfyUI-GGUF video VAEs use 5, a scalar has 0) and
+  tensor type ids from forks' own quantisations. The u64 wrap and overrun
+  checks still run on every tensor. `MFV-GGUF-002` treats a vocabulary kept
+  under an architecture's own prefix (`<arch>.tokenizer.tokens`) as data, like
+  `tokenizer.ggml.tokens`.
+
+## 1.7.0 (2026-10-30)
+
+### Added
+
+- The load guard refuses remote code. With `trust_remote_code=True`,
+  transformers runs a model repo's own Python files; once `hayward.guard` is
+  imported, that code is refused before it runs (`MFV-HF-002`) unless
+  `install(remote_code=["org/name"])` names the repo. This changes what
+  `import hayward.guard` does for anyone loading remote code today.
+
+## 1.6.0 (2026-10-30)
+
+### Fixed
+
+- Walking a tar can no longer be made to pin the CPU (#10). A compressed tar now
+  has a 500 MB budget on decompressed bytes, checked before each member is read
+  or skipped, and a GNU long-name or pax header over 1 MB is refused before it is
+  read into memory. Either stops the walk with an `MFV-SKIP-002` coverage
+  finding, keeping what was already found.
+
+### Added
+
+- Compressed tars are scanned: `.tgz`, `.tbz2`, `.txz`, `.tar.gz`, `.tar.bz2`
+  and `.tar.xz`, now that the walk is bounded. The pre-commit hook's file
+  pattern includes them, and `hayward hub` fetches them.
+
+### Changed
+
+- Constructors of plain values (`int`, `float`, `bool`, `str`, `bytes`,
+  `range`, in both the `builtins` and `__builtin__` spellings) are on the
+  known-safe list, like `list`, `dict` and `set` already were. They no longer
+  add an INFO "unrecognized global" to ordinary files. `getattr`, `type` and
+  `eval` stay off the list.
+- The package's own comments and docstrings describe attacks in words instead
+  of quoting payloads, so other scanners stop flagging Hayward itself (#17). A
+  test keeps it that way.
+
+## 1.5.0 (2026-10-30)
+
+### Added
+
+- `hayward hub org/name` fetches a Hugging Face repo's scannable files at a pinned
+  commit and scans them, so a repo can be checked before it is downloaded into a
+  project. It uses the network; `hayward scan` still makes no network calls. A
+  big zip checkpoint is read by Range request for its pickle member only, so a multi-gigabyte `.pt` or `.bin` is checked by fetching a few
+  kilobytes; the run says the tensor data was not read. Other files over
+  `--max-file-mb` are listed as NOT SCANNED with the reason, never as clean. File
+  names from the API are checked, Hub hashes are verified, and `HF_TOKEN` goes
+  only to `huggingface.co`.
+
+- `hayward lock org/name` pins a repo's commit and every file's hash for the
+  `transformers` `from_pretrained` profile, and `hayward lock --verify` checks a
+  downloaded snapshot against it offline (missing, changed and extra files fail).
+  It fails closed: code loaded from another repo, or an adapter's base model, is
+  recorded as unresolved and the lock is marked `needs_review`.
+
+- `hayward explain FILE` shows what a pickle would do, as readable lines, one per
+  call, with a "why" line that uses the scanner's own allow and deny lists, so
+  `explain` and `scan` agree. Nothing is run. Known-safe calls and plain object
+  rebuilds are counted on one line unless `--all` is given. Reads bare pickles,
+  zip checkpoints and old tar checkpoints; names from the file are shown escaped.
+
+### Fixed
+
+- `distutils.spawn.spawn` (and `setuptools._distutils.spawn`, where `distutils`
+  resolves on Python 3.12+) is now denied. It runs a program, and a public
+  scanner-bypass proof of concept called it with a list argument that no argument
+  check reads as a command, so it came out as INFO. The reference corpus had the
+  same file labelled benign; it is now labelled malicious.
+
+## 1.4.3 (2026-10-29)
+
+### Fixed
+
+- Binary data in a pickle no longer comes out HIGH (`MFV-PICKLE-006`). A
+  protocol 2 pickle stores a bytes literal as `_codecs.encode(text, 'latin1')`,
+  and for binary data that text is random characters that matched the
+  command-shape check by chance (a backtick, a `;` beside a space). Resnet and
+  zipformer checkpoints were affected. The text is now turned back into bytes
+  first, so the printable-ASCII gate that already applies to other bytes
+  arguments applies here too. Readable command text still flags. As with
+  protocol 3 bytes, a payload with a control character added is not matched.
+
+### Changed
+
+- `MFV-GGUF-001` (a `.gguf` file with no GGUF magic) is now INFO and counts as a
+  coverage gap: **not a clean verdict**, no longer a HIGH that fails
+  `--fail-on high`. A pickle, zip or other dangerous format wearing a `.gguf`
+  name is still `MFV-CONFUSE-001` at HIGH and is scanned as what it is.
+  Unverified bytes are reported as unverified, not as a threat.
+
+## 1.4.2 (2026-10-28)
+
+### Changed
+
+- PyPI summary, keywords and the README opening now name the formats Hayward
+  scans (PyTorch, pickle, joblib, GGUF, SafeTensors, ONNX, Keras), so the
+  package is easier to find. No scanner or rule changes.
+
 ## 1.4.1 (2026-10-23)
 
 ### Added

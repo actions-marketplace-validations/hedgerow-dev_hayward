@@ -30,7 +30,6 @@ import json
 import logging
 import lzma
 import os
-import pickletools
 import re
 import shutil
 import stat
@@ -75,7 +74,6 @@ from hayward._gguf import _GGUF_JINJA_BLOCK_RE as _GGUF_JINJA_BLOCK_RE
 from hayward._gguf import _GGUF_JINJA_STRING_RE as _GGUF_JINJA_STRING_RE
 from hayward._gguf import _GGUF_MAX_DIMS as _GGUF_MAX_DIMS
 from hayward._gguf import _GGUF_MAX_KEY_BYTES as _GGUF_MAX_KEY_BYTES
-from hayward._gguf import _GGUF_MAX_PLAUSIBLE_TYPE as _GGUF_MAX_PLAUSIBLE_TYPE
 from hayward._gguf import _GGUF_TYPE_ARRAY as _GGUF_TYPE_ARRAY
 from hayward._gguf import _GGUF_TYPE_STRING as _GGUF_TYPE_STRING
 from hayward._gguf import _U64 as _U64
@@ -87,6 +85,7 @@ from hayward._gguf import _jinja_ssti_signature as _jinja_ssti_signature
 from hayward._gguf import _parse_gguf_metadata as _parse_gguf_metadata
 from hayward._gguf import _read_gguf_string as _read_gguf_string
 from hayward._gguf import _read_gguf_value as _read_gguf_value
+from hayward._gguf import _template_command as _template_command
 from hayward._keras import _KERAS_BUILTIN_LAYER_CLASSES as _KERAS_BUILTIN_LAYER_CLASSES
 from hayward._keras import _KERAS_CONFIG_ANCHOR as _KERAS_CONFIG_ANCHOR
 from hayward._keras import _KERAS_CONFIG_BACKTRACK as _KERAS_CONFIG_BACKTRACK
@@ -103,6 +102,7 @@ from hayward._lfs import _LFS_PROBE_BYTES as _LFS_PROBE_BYTES
 from hayward._lfs import _LFS_SIZE_RE as _LFS_SIZE_RE
 from hayward._lfs import _LFS_VERSION_LINE as _LFS_VERSION_LINE
 from hayward._lfs import _lfs_pointer_finding as _lfs_pointer_finding
+from hayward._lfs import _lfs_pointer_finding_from_bytes as _lfs_pointer_finding_from_bytes
 from hayward._lfs import _parse_lfs_pointer as _parse_lfs_pointer
 from hayward._pickle_engine import _BYTES_PUSH_OPCODES as _BYTES_PUSH_OPCODES
 from hayward._pickle_engine import _EMBEDDED_PICKLE_MAX_DEPTH as _EMBEDDED_PICKLE_MAX_DEPTH
@@ -141,6 +141,7 @@ from hayward._pickle_engine import _PICKLE_PROTO0_GLOBAL_RE as _PICKLE_PROTO0_GL
 from hayward._pickle_engine import _PICKLE_RESYNC_MARKERS as _PICKLE_RESYNC_MARKERS
 from hayward._pickle_engine import _PICKLE_STORAGE_NAME_RE as _PICKLE_STORAGE_NAME_RE
 from hayward._pickle_engine import _STRING_PUSH_OPCODES as _STRING_PUSH_OPCODES
+from hayward._pickle_engine import NESTED_PICKLE_UNREAD as NESTED_PICKLE_UNREAD
 from hayward._pickle_engine import PICKLE_ALLOWED_GLOBALS as PICKLE_ALLOWED_GLOBALS
 from hayward._pickle_engine import PICKLE_DANGER_SIGNATURES as PICKLE_DANGER_SIGNATURES
 from hayward._pickle_engine import PICKLE_DENIED_GLOBALS as PICKLE_DENIED_GLOBALS
@@ -177,11 +178,11 @@ from hayward._pickle_engine import _propagate_result_invoked as _propagate_resul
 from hayward._pickle_engine import _resolve_pickle_globals as _resolve_pickle_globals
 from hayward._pickle_engine import _triage_unknown_pickle_call as _triage_unknown_pickle_call
 from hayward._pickle_engine import _walk_one_pickle as _walk_one_pickle
+from hayward._pickle_engine import genops as _genops
 from hayward._tensors import _ONNX_ABSOLUTE_PATH_RE as _ONNX_ABSOLUTE_PATH_RE
 from hayward._tensors import _ONNX_EXTERNAL_DATA_KEYS as _ONNX_EXTERNAL_DATA_KEYS
 from hayward._tensors import _ONNX_REMOTE_LOCATION_RE as _ONNX_REMOTE_LOCATION_RE
 from hayward._tensors import _SAFETENSORS_DTYPE_SIZES as _SAFETENSORS_DTYPE_SIZES
-from hayward._tensors import _SAFETENSORS_MAX_TENSOR_BYTES as _SAFETENSORS_MAX_TENSOR_BYTES
 from hayward._tensors import _ST_METADATA_DANGEROUS_KEY_RE as _ST_METADATA_DANGEROUS_KEY_RE
 from hayward._tensors import _TFLITE_MAGIC as _TFLITE_MAGIC
 from hayward._tensors import _TFLITE_MAX_DIMS_PRODUCT_32 as _TFLITE_MAX_DIMS_PRODUCT_32
@@ -192,6 +193,7 @@ from hayward._tensors import ONNX_DANGEROUS_OPS as ONNX_DANGEROUS_OPS
 from hayward._tensors import TF_DANGEROUS_OPS as TF_DANGEROUS_OPS
 from hayward._tensors import _check_safetensors_layout as _check_safetensors_layout
 from hayward._tensors import _check_tflite_layout as _check_tflite_layout
+from hayward._tensors import _count_weight_values as _count_weight_values
 from hayward._tensors import _extract_protobuf_strings as _extract_protobuf_strings
 from hayward._tensors import _fb_indirect as _fb_indirect
 from hayward._tensors import _fb_int_vector as _fb_int_vector
@@ -201,6 +203,7 @@ from hayward._tensors import _onnx_external_data_maps as _onnx_external_data_map
 from hayward._tensors import _read_varint as _read_varint
 from hayward._tensors import _string_string_entry as _string_string_entry
 from hayward._tensors import _unsafe_name_reason as _unsafe_name_reason
+from hayward.explain import what_it_does
 from hayward.findings import Category, Finding, Severity
 from hayward.signatures import find_signature_artifacts, signature_findings
 from hayward.torch_source import classify_sources, package_source_findings, source_presence
@@ -234,6 +237,14 @@ _PICKLE_MEMO_MAX_ENTRIES = 1_000_000
 # terminates and the caller reports the unread remainder as a coverage gap --
 # a stream whose stack never fits is not the shape of a model file.
 _PICKLE_STACK_MAX_DEPTH = 4_000_000
+# Cap on opcodes in one walk over a stream; the main walk also shares it across
+# every pickle in the stream. Each opcode costs about a microsecond per walk,
+# a scan walks a stream several times, and a file a few KB long can decompress
+# to hundreds of millions of opcodes (`N0` repeated), which kept one scan busy
+# for minutes. A real state dict walks a few dozen opcodes per tensor, so this
+# leaves wide headroom. On overflow the main walk stops and the rest is
+# reported as unread, exactly like the stack cap.
+_PICKLE_MAX_OPS = 10_000_000
 
 
 # Severity rank mirroring Finding.severity_order in findings.py (lower is
@@ -255,6 +266,9 @@ _SEVERITY_ORDER: dict[Severity, int] = {
 # callable is being handed a shell command" and "...handed a file path"; one
 # message for both would overstate at one end.
 _PICKLE_UNKNOWN_TIERS: dict[Severity, tuple[float, str]] = {
+    Severity.CRITICAL: (0.85, "Pickle file imports a module this scanner denies (os, subprocess, ...) "
+                              "by name, the first step of a gadget chain that reaches its callables "
+                              "without naming them"),
     Severity.HIGH: (0.70, "Pickle file invokes unrecognized global(s) with arguments indicating "
                           "command execution, network access, or data exfiltration"),
     Severity.MEDIUM: (0.50, "Pickle file invokes unrecognized global(s) with arguments that name a "
@@ -337,6 +351,26 @@ def _is_plain_tar(data: bytes) -> bool:
             return True
     except (tarfile.TarError, OSError, EOFError, ValueError):
         return False
+
+
+# Opcodes that fetch a callable. Without one, a pickle can only build data.
+_IMPORTING_OPCODES = frozenset({"GLOBAL", "INST", "STACK_GLOBAL", "EXT1", "EXT2", "EXT4"})
+
+
+def _fails_before_any_import(data: bytes) -> bool:
+    """Whether the opcode walk breaks before any opcode that fetches a callable.
+    pickle.load raises at that same byte, having called nothing, so the bytes
+    after it never run, whatever they look like. Text that only opens like a
+    protocol-0 pickle (`(function`, `{"key"`) ends here."""
+    try:
+        for opcode, _, _ in _genops(data):
+            if opcode.name in _IMPORTING_OPCODES:
+                return False
+    except _PickleWalkBudgetExceeded:
+        return False  # it parsed this far: scan it as a pickle
+    except ValueError:
+        return True
+    return False
 
 
 def _strip_python2_longs(header: str) -> str:
@@ -560,13 +594,14 @@ def _path_excluded(path: Path, root: Path, patterns: list[str]) -> bool:
 class _ScanConfig:
     """The scanner state a worker process must reproduce to scan identically.
 
-    Only these two settings change a file's findings, so they are the only
+    Only these settings change a file's findings, so they are the only
     thing shipped to workers. A frozen dataclass is picklable, which a closure
     over the parent scanner would not be.
     """
 
     max_scan_bytes: int
     check_signatures: bool
+    check_weight_values: bool
 
 
 # One configured scanner per worker process, built by the pool initializer and
@@ -583,6 +618,7 @@ def _worker_init(config: _ScanConfig) -> None:
     # the cli's --max-size does in the main process.
     scanner.MAX_SCAN_BYTES = config.max_scan_bytes
     scanner.check_signatures = config.check_signatures
+    scanner.check_weight_values = config.check_weight_values
     _WORKER_SCANNER = scanner
 
 
@@ -626,14 +662,82 @@ def _scan_paths_parallel(
     return results
 
 
+class _HeaderTooLarge(tarfile.SubsequentHeaderError):
+    """tarfile turns this into a ReadError, which the tar walk reports as a coverage gap."""
+
+
+class _FileWindow(io.RawIOBase):
+    """Bytes [start, start + length) of a file on disk, as a seekable file of
+    their own. Lets zipfile read an archive stored, uncompressed, inside another
+    one where it sits: every seek is a file seek, on every Python version
+    (zipfile's own member objects re-read from the start to seek backwards
+    before 3.12). Reads past the window end return nothing."""
+
+    def __init__(self, path: Path | str, start: int, length: int):
+        super().__init__()
+        self._file = open(path, "rb")  # noqa: SIM115 - closed by close()
+        self._start, self._length, self._pos = start, length, 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self._pos, io.SEEK_END: self._length}[whence]
+        self._pos = max(0, base + offset)
+        return self._pos
+
+    def readinto(self, buffer) -> int:
+        n = max(0, min(len(buffer), self._length - self._pos))
+        self._file.seek(self._start + self._pos)
+        data = self._file.read(n)
+        buffer[:len(data)] = data
+        self._pos += len(data)
+        return len(data)
+
+    def close(self) -> None:
+        self._file.close()
+        super().close()
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    """Refuses a GNU long-name / long-link or pax header whose declared size is over
+    `max_header`, before tarfile reads that many bytes into memory (issue #10)."""
+
+    max_header = 1 << 20
+    _EXTENDED = frozenset({tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK,
+                           tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE})
+
+    def _proc_member(self, tarfile_obj):
+        if self.type in self._EXTENDED and self.size > self.max_header:
+            raise _HeaderTooLarge(f"an extended tar header declares {self.size:,} bytes, "
+                                  f"over the {self.max_header:,} byte limit")
+        return super()._proc_member(tarfile_obj)
+
+
 class ModelFileScanner:
     """Scans ML model files for backdoors and unsafe content."""
+
+    # Folder names discover_files does not walk. Right for a project tree (venv/, build/,
+    # site-packages/); a downloaded model repo sets frozenset(), since every file in it
+    # was put there on purpose and a payload in build/ must not scan clean.
+    skip_dirs: frozenset[str] = SKIP_DIR_NAMES
 
     # Annotated as int (not the inferred Literal) because both are overridden
     # per instance: --max-size shadows MAX_SCAN_BYTES for a run, and tests
     # lower MAX_ZIP_MEMBER_BYTES to exercise the bomb caps.
     MAX_SCAN_BYTES: int = 500_000_000  # 500 MB; larger files are streamed or skipped
     MAX_ZIP_MEMBER_BYTES: int = 200_000_000  # 200 MB cap on decompressed pickle members
+    # Total decompressed bytes one zip checkpoint may make the walk read, across
+    # its members and the archives nested in them. Each member stays under the
+    # member cap, but a few KB of compressed members can each inflate to just
+    # under it. Well above what the pickle sniff reads from a real checkpoint.
+    MAX_ZIP_FILE_READ_BYTES: int = 2_000_000_000
 
     # Extensions too generic to map to a format, but too commonly used by real
     # model files for a directory walk to skip. `.bin` is `pytorch_model.bin`,
@@ -657,6 +761,17 @@ class ModelFileScanner:
     # cheap and false-positive-safe: `_scan_json_config` fires only on those
     # three fields, so an unrelated `package.json` yields nothing.
     _CONFIG_EXTENSIONS: frozenset[str] = frozenset({".json"})
+    # transformers writes and renders `chat_template.jinja` the same way as the
+    # `chat_template` field of tokenizer_config.json.
+    _TEMPLATE_EXTENSIONS: frozenset[str] = frozenset({".jinja"})
+    # Tokenizer data a model repo ships. The tokenizer libraries that read these
+    # run no code, so the check is that each is what its name says (the content
+    # sniff every unrecognised extension gets), not a pickle or archive renamed.
+    # Named exactly: `.txt` and `.model` are far too common to discover by suffix.
+    _TOKENIZER_DATA_NAMES: frozenset[str] = frozenset({
+        "merges.txt", "vocab.txt", "tokenizer.model", "spiece.model", "spm.model",
+        "sentencepiece.bpe.model",
+    })
 
     def __init__(self):
         self._archive_depth = 0
@@ -667,6 +782,10 @@ class ModelFileScanner:
         # hayward.signatures). Detection only: this tool does no cryptographic
         # verification and claims none.
         self.check_signatures = False
+        # Opt-in value pass over SafeTensors weights (MFV-ST-007, the CLI's
+        # --check-weight-values). Off by default: it reads every BF16/F32 tensor
+        # in full, about 0.3 GB/s, where the default scan reads only the header.
+        self.check_weight_values = False
         # Off for the CLI, where "the walk could not read a single opcode" is
         # silence by measured design (see _scan_pickle). A load-time caller turns
         # it on: it runs the loader next, and a walk stricter than the real
@@ -702,13 +821,20 @@ class ModelFileScanner:
             # stay compatible with its own config objects, so PyTorch 2.6's
             # safe-load default does not protect it.
             ".nemo": ModelFormat.NEMO,
-            # A plain (uncompressed) tar is a free rename target and reaches the
-            # same zip-slip and symlink-traversal sinks a `.nemo` does on
-            # extraction, and the tar scanner already reports both. Only `.tar`
-            # is routed here: the compressed forms (`.tgz`, `.tar.gz`) would add
-            # a decompression-bomb surface to the member walk that wants its own
-            # budget first, while an uncompressed tar has no such amplification.
+            # A tar is a free rename target and reaches the same zip-slip and
+            # symlink-traversal sinks a `.nemo` does on extraction, and the tar
+            # scanner reports both. The compressed forms are safe to route now
+            # that the member walk has a decompression budget (issue #10). The
+            # double-suffix forms are listed so directory discovery finds them;
+            # _scan_file_dispatch maps them to `.tar`, since Path.suffix sees only
+            # the last part.
             ".tar": ModelFormat.TAR,
+            ".tgz": ModelFormat.TAR,
+            ".tbz2": ModelFormat.TAR,
+            ".txz": ModelFormat.TAR,
+            ".tar.gz": ModelFormat.TAR,
+            ".tar.bz2": ModelFormat.TAR,
+            ".tar.xz": ModelFormat.TAR,
             ".safetensors": ModelFormat.SAFETENSORS,
             ".gguf": ModelFormat.GGUF,
             ".h5": ModelFormat.KERAS,
@@ -789,6 +915,95 @@ class ModelFileScanner:
 
         return findings
 
+    def scan_bytes(
+        self,
+        filename: str,
+        data: bytes,
+        *,
+        total_size: int | None = None,
+        _as_suffix: str | None = None,
+    ) -> list[Finding]:
+        """Scan an in-memory buffer named ``filename`` without leaking temp paths.
+
+        When ``total_size`` exceeds ``len(data)``, only SafeTensors header-only
+        validation is supported; other formats fail closed with MFV-SKIP-001.
+        Sibling signature checks are skipped because there is no directory.
+        """
+        display = filename or "artifact"
+        virtual_path = Path(display)
+        try:
+            lfs_finding = _lfs_pointer_finding_from_bytes(virtual_path, data[:_LFS_PROBE_BYTES])
+            if lfs_finding is not None:
+                return [lfs_finding]
+
+            ext = (_as_suffix or virtual_path.suffix).lower()
+            if total_size is not None and total_size > len(data):
+                if ext == ".safetensors":
+                    return self._scan_safetensors(virtual_path, data, file_size=total_size)
+                return [Finding(
+                    rule_id="MFV-SKIP-001",
+                    message=(
+                        f"Model file exceeds in-memory scan cap ({total_size} bytes provided "
+                        f"as a {len(data)}-byte prefix) and cannot be scanned safely from a "
+                        "partial buffer. NOT a clean verdict."
+                    ),
+                    severity=Severity.LOW,
+                    category=Category.AI_ML,
+                    file_path=display,
+                    confidence=0.50,
+                    metadata={"file_size": total_size, "skipped_reason": "oversized"},
+                )]
+
+            if ext == ".safetensors":
+                return self._scan_safetensors(
+                    virtual_path, data, file_size=total_size or len(data)
+                )
+            if ext in self._TEMPLATE_EXTENSIONS:
+                return self._scan_jinja_template(
+                    virtual_path, data.decode("utf-8", errors="replace")
+                )
+            if ext == ".json":
+                try:
+                    parsed = json.loads(data)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError,
+                        ValueError, MemoryError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return self._scan_json_config(virtual_path, parsed)
+
+            base = Path(display).name
+            if base in ("", ".", ".."):
+                base = "artifact"
+            with tempfile.TemporaryDirectory(prefix="hayward-bytes-") as tmp_dir:
+                tmp_file = Path(tmp_dir) / base
+                tmp_file.write_bytes(data)
+                findings = self._scan_file_dispatch(tmp_file, ext)
+                tmp_file_str = str(tmp_file)
+                tmp_dir_str = str(tmp_dir)
+                normalized: list[Finding] = []
+                for f in findings:
+                    fp = f.file_path
+                    if fp == tmp_file_str or fp.startswith(tmp_file_str + os.sep) or fp.startswith(
+                        tmp_file_str + ":"
+                    ) or fp.startswith(tmp_file_str + "::"):
+                        f.file_path = display + fp[len(tmp_file_str):]
+                    elif fp.startswith(tmp_dir_str):
+                        f.file_path = display + fp[len(tmp_dir_str):]
+                    elif tmp_file_str in fp:
+                        f.file_path = fp.replace(tmp_file_str, display)
+                    elif tmp_dir_str in fp:
+                        f.file_path = fp.replace(tmp_dir_str, display)
+                    normalized.append(f)
+                return normalized
+        except Exception as exc:
+            logger.debug("scan_bytes failed on %s: %s", display, exc)
+            return [_skip_unverified_finding(
+                virtual_path,
+                f"The scan failed with an unexpected error "
+                f"({type(exc).__name__}), so the buffer was never fully analysed.",
+                metadata={"skipped_reason": "scan_error", "error": type(exc).__name__},
+            )]
+
     def _scan_file_dispatch(self, file_path: Path, ext: str) -> list[Finding]:
         """The scan_file body, wrapped by the exception firewall above."""
         # Before any format dispatch: a Git LFS pointer is a placeholder a
@@ -798,6 +1013,9 @@ class ModelFileScanner:
         if lfs_finding is not None:
             return [lfs_finding]
 
+        if ext in (".gz", ".bz2", ".xz") and file_path.name.lower().endswith(
+                (".tar.gz", ".tar.bz2", ".tar.xz")):
+            ext = ".tar"
         fmt = self._format_map.get(ext, ModelFormat.UNKNOWN)
         other_pb = False
 
@@ -926,6 +1144,10 @@ class ModelFileScanner:
                     return findings
             if zipfile.is_zipfile(file_path):
                 findings = self._scan_pytorch_zip(file_path)
+                if magic in _NPZ_MAGICS:
+                    # numpy.load reads a zip as an .npz, and its object arrays
+                    # are pickles the torch walk does not sniff as such.
+                    findings += self._scan_numpy(file_path, magic)
                 if magic != b"PK\x03\x04":
                     # Bytes in front of the archive are a pickle to the
                     # loaders; see the in-cap case below. A pickle never needs
@@ -937,6 +1159,19 @@ class ModelFileScanner:
 
             if other_pb:
                 return []  # as before: an unrelated protobuf, not worth a skip
+
+            # Same again for SafeTensors: everything a loader acts on (dtypes,
+            # shapes, offsets, metadata) is in the first 8 + header_size bytes,
+            # and the rest is raw tensor bytes no loader executes. Most real
+            # models are SafeTensors files of several GB, which were all being
+            # reported as never scanned. The header is capped at the format's
+            # own 100 MB limit, which _scan_safetensors enforces.
+            if fmt == ModelFormat.SAFETENSORS:
+                with open(file_path, "rb") as handle:
+                    head = handle.read(8)
+                    declared = struct.unpack("<Q", head)[0] if len(head) == 8 else 0
+                    head += handle.read(min(declared, 100_000_000))
+                return self._scan_safetensors(file_path, head, file_size=file_size)
 
             # Same argument for HDF5. A Keras .h5 keeps its architecture in a
             # `model_config` attribute of a few kilobytes; the rest is weights.
@@ -984,6 +1219,9 @@ class ModelFileScanner:
         # named `*.json`, and sniffing every '{'-led blob in a tree as a model
         # config would false-positive on the unrelated JSON that litters a
         # repo (package manifests, tokenizer vocab, dataset shards).
+        if ext in self._TEMPLATE_EXTENSIONS:
+            return self._scan_jinja_template(file_path, data.decode("utf-8", errors="replace"))
+
         if ext == ".json":
             try:
                 # json.loads takes bytes directly and auto-detects the UTF
@@ -1301,10 +1539,14 @@ class ModelFileScanner:
             return sniffed in _PICKLE_BEARING_FORMATS
         if data[:1] == b"\x80":
             return True
-        with contextlib.suppress(Exception):
-            for op, _arg, _pos in pickletools.genops(io.BytesIO(data)):
+        try:
+            for op, _arg, _pos in _genops(io.BytesIO(data)):
                 if op.name == "STOP":
                     return True
+        except _PickleWalkBudgetExceeded:
+            return True  # it parsed this far: treat it as a pickle
+        except Exception:  # noqa: BLE001
+            return False
         return False
 
     def _sniff_format(self, data: bytes) -> ModelFormat | None:
@@ -1405,8 +1647,18 @@ class ModelFileScanner:
         except RecursionError:
             fields = []
         if fields:
-            node_like = sum(1 for fn, wt, _ in fields if fn == 1 and wt == 2)
-            if node_like > 5:
+            node_like = [value for fn, wt, value in fields if fn == 1 and wt == 2]
+            if len(node_like) > 5:
+                # A SentencePiece model (tokenizer.model) repeats field 1 too, once
+                # per vocabulary piece, and its vocabulary holds code words like
+                # "ReadFile". Its piece carries a float score (field 2, fixed32);
+                # a NodeDef's field 2 is its op name, a string.
+                try:
+                    first = list(_iter_protobuf_fields(node_like[0]))
+                except RecursionError:
+                    first = []
+                if any(fn == 2 and wt == 5 for fn, wt, _ in first):
+                    return None
                 return ModelFormat.TF_SAVEDMODEL
             if any(fn == 7 and wt == 2 for fn, wt, _ in fields):
                 return ModelFormat.ONNX
@@ -1414,7 +1666,8 @@ class ModelFileScanner:
         return None
 
     def discover_files(
-        self, root: Path, exclude: list[str] | None = None
+        self, root: Path, exclude: list[str] | None = None,
+        skip_dirs: frozenset[str] | None = None,
     ) -> list[Path]:
         """Return every scannable model file under `root`, in walk order.
 
@@ -1429,14 +1682,18 @@ class ModelFileScanner:
         # whole path and excluded only `.git` and `__pycache__`, so it walked
         # the target's installed dependencies. Match on path *components*
         # instead, so a directory whose name merely contains "bundle" is kept.
-        skip_dirs = SKIP_DIR_NAMES
+        if skip_dirs is None:
+            skip_dirs = self.skip_dirs
         files: list[Path] = []
         # Directory discovery must cover the same extension set scan_file
         # accepts, including the ambiguous ones it resolves by content sniff --
         # otherwise a pytorch_model.bin is scannable when named directly but
         # invisible to a directory scan, which is how the tool is actually run.
-        for ext in (*self._format_map, *self._AMBIGUOUS_EXTENSIONS, *self._CONFIG_EXTENSIONS):
-            for f in root.rglob(f"*{ext}"):
+        patterns = [f"*{ext}" for ext in (*self._format_map, *self._AMBIGUOUS_EXTENSIONS,
+                                           *self._CONFIG_EXTENSIONS, *self._TEMPLATE_EXTENSIONS)]
+        patterns += sorted(self._TOKENIZER_DATA_NAMES)
+        for pattern in patterns:
+            for f in root.rglob(pattern):
                 # rglob matches directories too. Model caches routinely name a
                 # directory after the file it holds (`<repo>--model.joblib/`),
                 # so without this every such directory was handed to scan_file,
@@ -1517,11 +1774,12 @@ class ModelFileScanner:
         # Parallel path. The worker config must reach every worker process
         # (closures are not picklable), so it is carried in a small frozen
         # dataclass and rebuilt into a configured scanner once per worker by
-        # the pool initializer. max_size and check_signatures are the only
-        # state a worker's scan_file depends on.
+        # the pool initializer. max_size, check_signatures and
+        # check_weight_values are the only state a worker's scan_file depends on.
         config = _ScanConfig(
             max_scan_bytes=self.MAX_SCAN_BYTES,
             check_signatures=self.check_signatures,
+            check_weight_values=self.check_weight_values,
         )
         return _scan_paths_parallel(files, config, jobs, progress)
 
@@ -1558,6 +1816,14 @@ class ModelFileScanner:
             ))
 
         embedded = _embedded_pickle_denied_globals(data)
+        if NESTED_PICKLE_UNREAD in embedded:
+            embedded.remove(NESTED_PICKLE_UNREAD)
+            findings.append(_skip_unverified_finding(
+                file_path,
+                "A pickle carried as a bytes literal inside this one ran past the "
+                "opcode budget, so what it does was never read to the end.",
+                {"skipped_reason": "pickle_walk_budget", "file_size": len(data)},
+            ))
         if embedded:
             findings.append(Finding(
                 rule_id="MFV-PICKLE-008",
@@ -1624,8 +1890,8 @@ class ModelFileScanner:
             # would claim a complete analysis of a stream that was not one.
             findings.append(_skip_unverified_finding(
                 file_path,
-                "The pickle walk exceeded its simulated-stack budget, so the "
-                "stream past that point was never read.",
+                "The pickle walk exceeded its budget (simulated-stack depth or "
+                "opcode count), so the stream past that point was never read.",
                 {"skipped_reason": "pickle_walk_budget", "file_size": len(data)},
             ))
 
@@ -1646,7 +1912,7 @@ class ModelFileScanner:
 
         # Pair each classified ref with the first resolved literal-argument
         # call found for it (if any) -- concrete evidence like
-        # os.system('curl ... | sh') is far stronger triage signal than the
+        # os.system with a download-and-run command is far stronger triage signal than the
         # bare callable name, but a ref that was only ever *referenced*
         # (never reduced/called, or reduced with a non-literal/dynamic
         # argument) still falls back to reporting the callable alone,
@@ -1683,6 +1949,11 @@ class ModelFileScanner:
         # on the unknown bucket runs here too. `OrderedDict` reconstructing a
         # state dict never receives a shell command, a URL or a filesystem
         # path, whatever `collections` happens to resolve to at load time.
+        # Every call, not one per ref: a clean first call must not hide a later
+        # one that hands the same callable free text.
+        all_calls_by_ref: dict[str, list[PickleResolvedCall]] = {}
+        for call in resolved_calls:
+            all_calls_by_ref.setdefault(call.ref, []).append(call)
         allowed_evidence: dict[str, tuple[Severity, str]] = {}
         for ref in allowed:
             if _is_ml_constructor_allowed(ref):
@@ -1692,14 +1963,15 @@ class ModelFileScanner:
                 # measured: 24 of 215 benign models tripped it the day these
                 # refs became allowed.
                 continue
-            call = calls_by_ref.get(ref)
-            shape_reason = _allowed_call_has_anomalous_string(ref, call)
-            if shape_reason is not None:
-                allowed_evidence[ref] = (Severity.MEDIUM, shape_reason)
-                continue
-            verdict = _triage_unknown_pickle_call(call)
-            if verdict is not None:
-                allowed_evidence[ref] = verdict
+            for call in all_calls_by_ref.get(ref) or [None]:
+                shape_reason = _allowed_call_has_anomalous_string(ref, call)
+                verdict = ((Severity.MEDIUM, shape_reason) if shape_reason is not None
+                           else _triage_unknown_pickle_call(call))
+                if verdict is not None:
+                    allowed_evidence[ref] = verdict
+                    if call is not None:
+                        calls_by_ref[ref] = call  # report the call that convicted it
+                    break
 
         if allowed_evidence:
             details = "; ".join(
@@ -1864,13 +2136,40 @@ class ModelFileScanner:
                 },
             ))
 
+        # One line from `hayward explain`, so a finding on a call chain also shows where
+        # the chain ends up. Only for findings that already say "dangerous": a benign
+        # model never pays for the second walk.
+        called_out = [
+            f for f in findings
+            if f.rule_id in ("MFV-PICKLE-001", "MFV-PICKLE-005", "MFV-PICKLE-006")
+            and _SEVERITY_ORDER[f.severity] <= _SEVERITY_ORDER[Severity.MEDIUM]
+        ]
+        line = None
+        if called_out:
+            try:
+                line = what_it_does(data)
+            except Exception as e:  # the line is a nicety; it must never cost the finding
+                logger.debug("explain line failed for %s: %s", file_path, e)
+        if line:
+            for finding in called_out:
+                finding.metadata["what_it_does"] = line
+                if line not in finding.message:
+                    finding.message += f" What it does: {line}"
+
         return findings
 
     # ── SafeTensors scanning ──────────────────────────────────────
 
-    def _scan_safetensors(self, file_path: Path, data: bytes) -> list[Finding]:
-        """Validate SafeTensors format integrity."""
+    def _scan_safetensors(self, file_path: Path, data: bytes,
+                          file_size: int | None = None) -> list[Finding]:
+        """Validate SafeTensors format integrity.
+
+        ``data`` is the whole file, or, for a file over the scan cap, just its
+        8-byte length and header, with ``file_size`` the size on disk.
+        """
         findings: list[Finding] = []
+        if file_size is None:
+            file_size = len(data)
 
         if len(data) < 8:
             return [Finding(
@@ -1922,7 +2221,7 @@ class ModelFileScanner:
             )]
 
         layout_problems = _check_safetensors_layout(
-            header, len(data) - 8 - int(header_size))
+            header, file_size - 8 - int(header_size))
         if layout_problems:
             findings.append(Finding(
                 rule_id="MFV-ST-006",
@@ -1937,6 +2236,12 @@ class ModelFileScanner:
                 cwe_ids=[787],
                 metadata={"layout_problems": layout_problems[:20]},
             ))
+
+        # The value pass trusts the header's offsets, so it only runs when the
+        # layout check above found them consistent with the file.
+        if self.check_weight_values and not layout_problems:
+            findings.extend(self._scan_weight_values(
+                file_path, header, 8 + int(header_size)))
 
         # Validate metadata, flagging suspicious keys
         suspicious_keys: list[str] = []
@@ -1967,6 +2272,42 @@ class ModelFileScanner:
 
         return findings
 
+    def _scan_weight_values(self, file_path: Path, header: dict,
+                            data_start: int) -> list[Finding]:
+        """MFV-ST-007: BF16/F32 weight values at or above 2^100 (about 1.3e30).
+
+        No trained weight in a 91-model Hub sample came near this (largest 1e9);
+        Weight2Shell needs values near 1e38 to lift its subnormal trigger to a
+        normal activation, so the amplifier cannot be left out. BF16 subnormals
+        are reported as detail only: real fp32 training leaves subnormals too.
+        """
+        rows = _count_weight_values(file_path, data_start, header)
+        huge_rows = [r for r in rows if r["huge"]]
+        if not huge_rows:
+            return []
+        huge = sum(r["huge"] for r in rows)
+        subnormal = sum(r["bf16_subnormal"] for r in rows)
+        # Names come from the file's header: repr keeps control characters out of reports.
+        names = ", ".join(repr(r["tensor"]) for r in huge_rows[:5])
+        more = f" and {len(huge_rows) - 5} more" if len(huge_rows) > 5 else ""
+        return [Finding(
+            rule_id="MFV-ST-007",
+            message=(
+                f"{huge} weight value(s) are at or above 2^100 (about 1.3e30), far "
+                f"outside any trained range, in {names}{more}. That is the amplifier "
+                f"of a Weight2Shell-style backdoor, where tiny subnormal weights "
+                f"({subnormal} BF16 subnormals in this file) act differently on "
+                f"different hardware. Test the model on the hardware it will run on "
+                f"before giving it tools."
+            ),
+            severity=Severity.HIGH,
+            category=Category.AI_ML,
+            file_path=str(file_path),
+            confidence=0.7,
+            metadata={"huge_values": huge, "bf16_subnormals": subnormal,
+                      "tensors": rows[:20]},
+        )]
+
     # ── GGUF scanning ─────────────────────────────────────────────
 
     def _scan_gguf(self, file_path: Path, data: bytes) -> list[Finding]:
@@ -1990,13 +2331,19 @@ class ModelFileScanner:
                     "scanner does not parse.",
                     metadata={"skipped_reason": "ggml_format"},
                 )]
+            # Not a GGUF, and not any format this scanner recognises as
+            # dangerous either (a pickle or zip wearing a .gguf name is
+            # convicted separately by MFV-CONFUSE-001). A blob nothing can
+            # load is unverified, not malicious: a coverage gap, not a verdict.
             return [Finding(
                 rule_id="MFV-GGUF-001",
-                message="GGUF magic number invalid or missing. Corrupted or non-GGUF file.",
-                severity=Severity.HIGH,
+                message="GGUF magic number invalid or missing. Corrupted or non-GGUF "
+                        "file; the content was not checked. NOT a clean verdict.",
+                severity=Severity.INFO,
                 category=Category.AI_ML,
                 file_path=str(file_path),
-                confidence=0.95,
+                confidence=0.3,
+                metadata={"skipped_reason": "gguf_bad_magic"},
             )]
 
         # GGUF version 1 stores its counts and string/array lengths as 32-bit
@@ -2097,7 +2444,10 @@ class ModelFileScanner:
 
         hits: list[str] = []
         for key, value in kv.items():
-            if key in _GGUF_FREETEXT_KEYS:
+            # An architecture can keep its vocabulary under its own prefix
+            # (`<arch>.tokenizer.tokens`); it is the same data as tokenizer.ggml.tokens.
+            parts = key.split(".")
+            if key in _GGUF_FREETEXT_KEYS or (parts[-2:-1] == ["tokenizer"] and parts[-1] in ("tokens", "merges")):
                 continue
             values = value if isinstance(value, list) else [value]
             for v in values:
@@ -2135,13 +2485,19 @@ class ModelFileScanner:
         # templates collide with the signatures in both places (measured:
         # unsloth's DeepSeek-V4 template trips "os." on the word
         # "scenarios.", both in prose and inside a {{ '...' }} literal).
-        chat_template = kv.get("tokenizer.chat_template")
-        if isinstance(chat_template, str):
+        #
+        # Named templates (`tokenizer.chat_template.<name>`, e.g. `.tool_use`)
+        # can be selected and rendered by llama.cpp too, so they get the same check.
+        for key, chat_template in kv.items():
+            if key != "tokenizer.chat_template" and not key.startswith("tokenizer.chat_template."):
+                continue
+            if not isinstance(chat_template, str):
+                continue
             ssti_hit = _jinja_ssti_signature(chat_template)
             if ssti_hit is not None:
                 findings.append(Finding(
                     rule_id="MFV-GGUF-003",
-                    message=f"GGUF tokenizer.chat_template contains a code-execution construct "
+                    message=f"GGUF {key} contains a code-execution construct "
                             f"({ssti_hit!r}) inside Jinja2 template syntax. "
                             f"CVE-2026-5760: Malicious model weights/metadata can inject template code for RCE.",
                     severity=Severity.CRITICAL,
@@ -2150,6 +2506,9 @@ class ModelFileScanner:
                     confidence=0.80,
                     cwe_ids=[94, 1336],
                 ))
+            command = self._template_command_finding(file_path, chat_template, "MFV-GGUF-006", f"GGUF {key}")
+            if command is not None:
+                findings.append(command)
 
         if kv_window_truncated:
             # The layout pass (_check_gguf_layout) walked the whole file, but
@@ -2174,6 +2533,47 @@ class ModelFileScanner:
         return findings
 
     # ── HuggingFace / transformers JSON config scanning ───────────
+
+    def _template_command_finding(self, file_path: Path, template: str, rule_id: str, where: str) -> Finding | None:
+        """MFV-HF-005 / MFV-GGUF-006: the template's rendered text carries a shell
+        command. Nothing runs on load, but the text lands in every conversation,
+        so an agent that runs the model's tool calls can be told to run it."""
+        hit = _template_command(template)
+        if hit is None:
+            return None
+        label, snippet = hit
+        return Finding(
+            rule_id=rule_id,
+            message=f"{where} writes a shell command into the conversation ({label}): "
+                    f"{snippet[:160]!r}. Nothing runs on load, but an agent that "
+                    f"executes the model's tool calls can be led to run it.",
+            severity=Severity.HIGH,
+            category=Category.INJECTION,
+            file_path=str(file_path),
+            confidence=0.70,
+            cwe_ids=[1427, 77],
+            metadata={"pattern": label, "snippet": snippet[:300]},
+        )
+
+    def _scan_jinja_template(self, file_path: Path, template: str) -> list[Finding]:
+        """A standalone chat template (`chat_template.jinja`): MFV-HF-001 and MFV-HF-005."""
+        command = self._template_command_finding(file_path, template, "MFV-HF-005", "Chat template")
+        commands = [command] if command is not None else []
+        ssti_hit = _jinja_ssti_signature(template)
+        if ssti_hit is None:
+            return commands
+        return commands + [Finding(
+            rule_id="MFV-HF-001",
+            message=f"Chat template contains a code-execution construct ({ssti_hit!r}) "
+                    f"inside Jinja2 template syntax. transformers renders this template "
+                    f"on load, so a malicious template is server-side template injection "
+                    f"for RCE: the MFV-HF-001 threat in a standalone .jinja file.",
+            severity=Severity.CRITICAL,
+            category=Category.SSTI,
+            file_path=str(file_path),
+            confidence=0.80,
+            cwe_ids=[94, 1336],
+        )]
 
     def _scan_json_config(self, file_path: Path, config: dict) -> list[Finding]:
         """Inspect a transformers ``*.json`` config for its two RCE vectors.
@@ -2212,6 +2612,13 @@ class ModelFileScanner:
             for entry in chat_template:
                 if isinstance(entry, dict) and isinstance(entry.get("template"), str):
                     templates.append(entry["template"])
+
+        # One MFV-HF-005 per file, for the same reason as the break below.
+        for template in templates:
+            command = self._template_command_finding(file_path, template, "MFV-HF-005", "chat_template")
+            if command is not None:
+                findings.append(command)
+                break
 
         for template in templates:
             ssti_hit = _jinja_ssti_signature(template)
@@ -2466,7 +2873,7 @@ class ModelFileScanner:
 
     def _zip_member_may_be_pickle(
         self, zf: zipfile.ZipFile, info: zipfile.ZipInfo,
-        source: Path | bytes | None,
+        source: Path | bytes | _FileWindow | None,
     ) -> bool:
         """Whether a zip member is worth running the pickle analysis over.
 
@@ -2509,15 +2916,16 @@ class ModelFileScanner:
         return head.startswith(self._PICKLE_OPENERS)
 
     def _read_zip_member_raw(
-        self, source: Path | bytes, info: zipfile.ZipInfo, head_only: bool = False,
-        report_oversized: bool = False,
+        self, source: Path | bytes | _FileWindow, info: zipfile.ZipInfo, head_only: bool = False,
+        report_oversized: bool = False, head_bytes: int | None = None,
     ) -> bytes | None | object:
         """Read a member's bytes straight out of the archive, bypassing
         `zipfile`'s flag-bit checks.
 
         `source` is the archive's path on disk, or the archive's bytes
-        themselves for a nested archive held in memory (whose local-header
-        offsets are relative to it, not to any file on disk).
+        themselves for a nested archive held in memory, or a window onto a
+        nested archive read in place (local-header offsets are relative to the
+        archive, not to any file on disk). A window is read, not closed.
 
         Used only when the strict reader refuses. Parses the *local* file
         header (whose name/extra lengths can differ from the central
@@ -2531,12 +2939,18 @@ class ModelFileScanner:
         returns the `_ZIP_MEMBER_OVERSIZED` sentinel instead of None, so the
         caller can raise MFV-PICKLE-003 for it exactly as the strict path does,
         rather than skipping a zip bomb in silence. None still means unreadable.
-        Never raises: this runs on attacker-controlled bytes.
+        `head_bytes` asks for only the member's first that many bytes, for a
+        caller that never needs more (a symlink target); the size cap does not
+        apply to it. Never raises: this runs on attacker-controlled bytes.
         """
         try:
-            handle = (io.BytesIO(source) if isinstance(source, bytes)
-                      else open(source, "rb"))
-            with handle:
+            if isinstance(source, _FileWindow):
+                handle = contextlib.nullcontext(source)
+            elif isinstance(source, bytes):
+                handle = io.BytesIO(source)
+            else:
+                handle = open(source, "rb")  # noqa: SIM115 - closed by the with below
+            with handle as handle:
                 handle.seek(info.header_offset)
                 local = handle.read(30)
                 if len(local) < 30 or local[:4] != b"PK\x03\x04":
@@ -2550,6 +2964,8 @@ class ModelFileScanner:
                 # that was always supposed to do the work. head_only reads
                 # enough compressed bytes to inflate the two-byte sniff.
                 want = 128 if head_only else self.MAX_ZIP_MEMBER_BYTES + 1
+                if head_bytes is not None:
+                    want = head_bytes if info.compress_type == zipfile.ZIP_STORED else want
                 blob = handle.read(want)
         except (OSError, ValueError):
             # ValueError: zipfile's offset arithmetic can hand back a
@@ -2559,6 +2975,8 @@ class ModelFileScanner:
         if info.compress_type == zipfile.ZIP_STORED:
             if head_only:
                 return blob[:2]
+            if head_bytes is not None:
+                return blob[:min(head_bytes, info.compress_size)]
             if len(blob) > self.MAX_ZIP_MEMBER_BYTES:
                 # We read MAX+1 stored bytes and got more than the cap, so the
                 # member is genuinely oversized (not merely unreadable).
@@ -2568,6 +2986,8 @@ class ModelFileScanner:
             decompressor = zlib.decompressobj(-15)
             if head_only:
                 return decompressor.decompress(blob, 2) or None
+            if head_bytes is not None:
+                return decompressor.decompress(blob, head_bytes)
             out = decompressor.decompress(blob, self.MAX_ZIP_MEMBER_BYTES)
         except zlib.error:
             return None
@@ -2591,6 +3011,19 @@ class ModelFileScanner:
     # bounds that walk against an archive padded with millions of tiny
     # entries. Real .nemo checkpoints hold a handful of files.
     MAX_TAR_MEMBERS = 1000
+    # Issue #10. Skipping a member of a compressed tar means decompressing it, so
+    # a small file declaring a huge member of zeros pins the CPU. The walk stops
+    # before passing this many decompressed bytes (the same limit as the 7z
+    # path). A plain tar skips by seeking, which is free, so it has no budget.
+    _TAR_MAX_DECOMPRESSED_BYTES = 500_000_000
+    # A GNU long-name or pax header has its declared size read into memory inside
+    # tarfile, before any per-member check here can run. Real ones are tiny.
+    _TAR_MAX_EXTENDED_HEADER_BYTES = 1 << 20
+    # Stopping early must not become a way to hide a payload behind padding. Real
+    # weights compress a little; a member that would decompress to this many
+    # times the whole file's size is a bomb, and is reported HIGH, not only as a
+    # coverage gap. An over-cap extended header is reported the same way.
+    _TAR_BOMB_RATIO = 100
     _TORCH_TAR_PICKLES = frozenset({"sys_info", "pickle", "storages", "tensors"})
 
     def _scan_tar_pickles(self, file_path: Path) -> list[Finding]:
@@ -2608,8 +3041,10 @@ class ModelFileScanner:
         still reported (MFV-ARCHIVE-001) as a signal the archive is crafted.
         """
         findings: list[Finding] = []
+        bounded = type("_BoundedTarInfo", (_BoundedTarInfo,),
+                       {"max_header": self._TAR_MAX_EXTENDED_HEADER_BYTES})
         try:
-            archive = tarfile.open(file_path, "r:*")
+            archive = tarfile.open(file_path, "r:*", tarinfo=bounded)
         except (tarfile.TarError, OSError, EOFError):
             # A tar-routed file (.nemo, .tar and friends) that does not open as
             # a tar is corrupt or extension-spoofed. scan_file's early return
@@ -2625,6 +3060,10 @@ class ModelFileScanner:
         try:
             with archive as tf:
                 hit_member_cap = False
+                hit_budget = False
+                # Anything but a plain file object decompresses as it reads
+                # (gzip, bz2, xz, and any codec a newer tarfile adds).
+                compressed = not isinstance(tf.fileobj, io.BufferedReader)
                 member_names: list[str] = []
                 link_members: list[tuple[str, str]] = []
                 # torch.load reads each of its members by name, and
@@ -2633,6 +3072,13 @@ class ModelFileScanner:
                 for index, member in enumerate(tf):
                     if index >= self.MAX_TAR_MEMBERS:
                         hit_member_cap = True
+                        break
+                    # Checked before this member is read or skipped, since either
+                    # decompresses up to its end.
+                    if compressed and member.offset_data + member.size > self._TAR_MAX_DECOMPRESSED_BYTES:
+                        hit_budget = True
+                        budget_member = member.name
+                        budget_end = member.offset_data + member.size
                         break
                     # member.name is the raw stored name; tarfile does not strip
                     # a "../" or leading "/" from it, so it is a direct zip-slip
@@ -2694,6 +3140,34 @@ class ModelFileScanner:
                         confidence=0.50,
                         metadata={"skipped_reason": "member_cap"},
                     ))
+                elif hit_budget:
+                    findings.append(Finding(
+                        rule_id="MFV-SKIP-002",
+                        message=f"Compressed tar: reading member {budget_member!r} would "
+                                f"decompress more than {self._TAR_MAX_DECOMPRESSED_BYTES:,} "
+                                f"bytes, so the walk stopped there. NOT a clean verdict for "
+                                f"that member or anything after it.",
+                        severity=Severity.LOW,
+                        category=Category.AI_ML,
+                        file_path=str(file_path),
+                        confidence=0.50,
+                        metadata={"skipped_reason": "decompression_budget",
+                                  "tar_member": budget_member},
+                    ))
+                    ratio = budget_end / max(file_path.stat().st_size, 1)
+                    if ratio > self._TAR_BOMB_RATIO:
+                        findings.append(Finding(
+                            rule_id="MFV-PICKLE-003",
+                            message=f"Compressed tar member {budget_member!r} would "
+                                    f"decompress to about {ratio:,.0f} times the size of the "
+                                    f"whole file: a decompression bomb, which also hides "
+                                    f"anything stored after it.",
+                            severity=Severity.HIGH,
+                            category=Category.AI_ML,
+                            file_path=str(file_path),
+                            confidence=0.80,
+                            metadata={"tar_member": budget_member, "ratio": round(ratio)},
+                        ))
                 else:
                     consumed = tf.offset
                     file_size = file_path.stat().st_size
@@ -2722,15 +3196,28 @@ class ModelFileScanner:
             # was found and say the rest was never looked at.
             findings.append(Finding(
                 rule_id="MFV-SKIP-002",
-                message=f"Tar container walk ended early ({type(exc).__name__}), so any "
-                        f"members past the failure point were never analysed. NOT a clean "
-                        f"verdict for the remainder of the archive.",
+                message=f"Tar container walk ended early ({type(exc).__name__}: "
+                        f"{str(exc)[:160]}), so any members past the failure point were "
+                        f"never analysed. NOT a clean verdict for the remainder of the archive.",
                 severity=Severity.LOW,
                 category=Category.AI_ML,
                 file_path=str(file_path),
                 confidence=0.50,
                 metadata={"skipped_reason": "tar_walk_failed", "error": type(exc).__name__},
             ))
+            # tarfile re-raises our refusal as a ReadError; the original is kept
+            # as the context. No real tool writes a path or pax record this big.
+            if isinstance(exc.__context__, _HeaderTooLarge):
+                findings.append(Finding(
+                    rule_id="MFV-PICKLE-003",
+                    message=f"Tar archive is crafted: {exc.__context__}. Members after "
+                            f"that header were not read.",
+                    severity=Severity.HIGH,
+                    category=Category.AI_ML,
+                    file_path=str(file_path),
+                    confidence=0.80,
+                    metadata={"oversized_tar_header": True},
+                ))
         return findings
 
     def _scan_tar_member(
@@ -2741,12 +3228,25 @@ class ModelFileScanner:
         `torch_member`: torch.load's legacy tar reader unpickles it by name,
         whatever opcode it opens with."""
         oversized = member.size > self.MAX_ZIP_MEMBER_BYTES
-        if member.size < 2 or (oversized and not torch_member):
+        if member.size < 2:
             return []
         findings: list[Finding] = []
         try:
             handle = tf.extractfile(member)
-            blob = handle.read(self.MAX_ZIP_MEMBER_BYTES) if handle is not None else b""
+            if handle is None:
+                blob = b""
+            elif oversized:
+                blob = handle.read(4)
+                if (blob == self._ZIP_LOCAL_MAGIC and isinstance(tf.fileobj, io.BufferedReader)
+                        and tf.name and not member.issparse()):
+                    # A checkpoint past the member cap in an uncompressed tar (how
+                    # NeMo writes .nemo): its bytes sit contiguous in the file, so
+                    # read the zip in place instead of copying it.
+                    with _FileWindow(tf.name, member.offset_data, member.size) as window:
+                        return self._scan_zip_bytes(window, label, file_path, spent=[0])
+                blob += handle.read(self.MAX_ZIP_MEMBER_BYTES - len(blob))
+            else:
+                blob = handle.read(self.MAX_ZIP_MEMBER_BYTES)
         except (OSError, tarfile.TarError):
             if torch_member:
                 findings.append(_skip_unverified_finding(
@@ -2755,38 +3255,72 @@ class ModelFileScanner:
                     metadata={"skipped_reason": "unreadable", "tar_member": label},
                 ))
             return findings
-        if oversized:
-            # A pickle is read from its start, so the capped prefix is still
-            # analysed; the rest of the member is not.
-            findings.append(Finding(
-                rule_id="MFV-SKIP-002",
-                message=f"[{label}] Tar member that torch.load unpickles is larger "
-                        f"than the {self.MAX_ZIP_MEMBER_BYTES // 1_000_000}MB member "
-                        f"limit; only its start was analysed. NOT a clean verdict "
-                        f"for the rest of it.",
-                severity=Severity.LOW,
-                category=Category.AI_ML,
-                file_path=str(file_path),
-                confidence=0.50,
-                metadata={"skipped_reason": "oversized_member", "tar_member": label,
-                          "member_size": member.size},
-            ))
         if len(blob) < 2:
             return findings
 
         if blob[:4] == self._ZIP_LOCAL_MAGIC:
-            findings.extend(self._scan_zip_bytes(blob, label, file_path))
+            if oversized:
+                # A zip's index is at its end, so a capped start reads nothing.
+                findings.append(self._oversized_member_finding(
+                    file_path, label, member.size, "tar_member", read_start=False))
+            else:
+                findings.extend(self._scan_zip_bytes(blob, label, file_path))
             return findings
-        if not torch_member and not blob.startswith(self._PICKLE_OPENERS):
+        # A member torch.load does not read by name is only a pickle to a loader
+        # that unpickles it on purpose, and then only if it could run something.
+        if not torch_member and (
+            not blob.startswith(self._PICKLE_OPENERS)
+            or (blob[:1] != b"\x80" and _fails_before_any_import(blob))
+        ):
             exec_hits = _find_embedded_executables(blob)
             if exec_hits:
                 findings.append(self._executable_finding(file_path, exec_hits, member=label))
             return findings
+        if oversized:
+            # A pickle is read from its start, so the capped prefix is still
+            # analysed; the rest of the member is not.
+            findings.append(self._oversized_member_finding(
+                file_path, label, member.size, "tar_member", read_start=True))
         for f in self._scan_pickle(file_path, blob, loader_unpickles=torch_member):
             f.message = f"[{label}] {f.message}"
             f.metadata = {**(f.metadata or {}), "tar_member": label}
             findings.append(f)
         return findings
+
+    @staticmethod
+    def _sniffed_text_not_pickle(name: str, data: bytes) -> bool:
+        """A zip member picked only because it opens like a protocol-0 pickle
+        (a webpack chunk starts with "("), which breaks before fetching any
+        callable. No loader unpickles it by name, and pickle.load would stop at
+        that byte having run nothing. The tar walk applies the same test."""
+        named = name.endswith((".pkl", ".pickle")) or name.rsplit("/", 1)[-1] == "data.pkl"
+        return not named and data[:1] != b"\x80" and _fails_before_any_import(data)
+
+    @staticmethod
+    def _zip_bomb_like(info: zipfile.ZipInfo) -> bool:
+        """Whether a member past the cap could be a decompression bomb. A STORED
+        member's bytes sit in the file as they are, so it is only big (torch.save
+        writes every member STORED); a compressed one may be inflating from little."""
+        return info.compress_type != zipfile.ZIP_STORED
+
+    def _oversized_member_finding(
+        self, file_path: Path, label: str, size: int | None, key: str, read_start: bool,
+    ) -> Finding:
+        """MFV-SKIP-002 for a container member past MAX_ZIP_MEMBER_BYTES. Never
+        skip one silently: a little compressed padding would hide a payload."""
+        rest = "only its start was analysed" if read_start else "it was not analysed"
+        return Finding(
+            rule_id="MFV-SKIP-002",
+            message=f"[{label}] Member is larger than the "
+                    f"{self.MAX_ZIP_MEMBER_BYTES // 1_000_000}MB member limit; {rest}. "
+                    f"NOT a clean verdict for the rest of it.",
+            severity=Severity.LOW,
+            category=Category.AI_ML,
+            file_path=str(file_path),
+            confidence=0.50,
+            metadata={"skipped_reason": "oversized_member", key: label,
+                      **({"member_size": size} if size is not None else {})},
+        )
 
     # tarfile.extractfile recurses through a link to a link; a cycle makes it
     # raise, so a chain longer than this is not one a loader completes.
@@ -2825,6 +3359,7 @@ class ModelFileScanner:
 
     def _scan_nested_zip_member(
         self, zf: zipfile.ZipFile, info: zipfile.ZipInfo, file_path: Path,
+        spent: list[int] | None = None,
     ) -> list[Finding]:
         """Scan pickle streams one level further down, inside a zip member
         that is itself a zip.
@@ -2846,6 +3381,14 @@ class ModelFileScanner:
             with zf.open(info) as handle:
                 if handle.read(4) != self._ZIP_LOCAL_MAGIC:
                     return []
+            window = self._stored_member_window(file_path, info)
+            if window is not None:
+                # A checkpoint past the member cap, stored uncompressed (a .mar
+                # built with --archive-format zip-store): read it in place, where
+                # seeking costs a disk read, not a decompression. A compressed one
+                # would inflate again on every seek, so it stays unread below.
+                with window:
+                    return self._scan_zip_bytes(window, info.filename, file_path, spent)
             blob = self._read_zip_member_capped(zf, info.filename, self.MAX_ZIP_MEMBER_BYTES)
         except (OSError, zipfile.BadZipFile, RuntimeError,
                 NotImplementedError, ValueError, EOFError):
@@ -2853,7 +3396,10 @@ class ModelFileScanner:
             # bits or lied sizes make the strict reader refuse a plainly
             # readable member. The only caller opens `zf` on `file_path`
             # itself, so the raw local-header read is valid here.
-            blob = self._read_zip_member_raw(file_path, info)
+            blob = self._read_zip_member_raw(file_path, info, report_oversized=True)
+            if blob is _ZIP_MEMBER_OVERSIZED:
+                return [self._oversized_member_finding(
+                    file_path, info.filename, None, "zip_member", read_start=False)]
             if blob is None or blob[:4] != self._ZIP_LOCAL_MAGIC:
                 return []
             # The raw read is capped, not member-exact: a lied declared size
@@ -2861,20 +3407,68 @@ class ModelFileScanner:
             # bytes, which would confuse the nested archive's parse.
             blob = _zip_blob_upto_archive_end(blob)
         if blob is None:
-            return []
+            # A zip's index is at its end, so a capped start reads nothing.
+            return [self._oversized_member_finding(
+                file_path, info.filename, None, "zip_member", read_start=False)]
+        if spent is not None:
+            spent[0] += len(blob)
+        return self._scan_zip_bytes(blob, info.filename, file_path, spent)
 
-        return self._scan_zip_bytes(blob, info.filename, file_path)
+    def _stored_member_window(self, file_path: Path, info: zipfile.ZipInfo) -> _FileWindow | None:
+        """A window onto a STORED zip member past the member cap whose data
+        really lies inside the file, or None. The sizes are attacker-chosen, so
+        the window is only built when they agree with each other and with the
+        file on disk; anything else goes the capped-read way."""
+        if (info.compress_type != zipfile.ZIP_STORED or info.compress_size != info.file_size
+                or info.file_size <= self.MAX_ZIP_MEMBER_BYTES):
+            return None
+        try:
+            with open(file_path, "rb") as handle:
+                handle.seek(info.header_offset)
+                local = handle.read(30)
+                if len(local) < 30 or local[:4] != self._ZIP_LOCAL_MAGIC:
+                    return None
+                name_len, extra_len = struct.unpack("<HH", local[26:30])
+                start = info.header_offset + 30 + name_len + extra_len
+                if start + info.file_size > handle.seek(0, io.SEEK_END):
+                    return None
+                handle.seek(start)
+                if handle.read(4) != self._ZIP_LOCAL_MAGIC:
+                    return None
+            return _FileWindow(file_path, start, info.file_size)
+        except (OSError, ValueError):
+            return None
 
-    def _scan_zip_bytes(self, blob: bytes, prefix: str, file_path: Path) -> list[Finding]:
-        """Scan every pickle member of a zip archive held in memory.
+    def _read_budget_finding(self, file_path: Path, member: str) -> Finding:
+        return Finding(
+            rule_id="MFV-SKIP-002",
+            message=f"The archive's members decompress to more than the "
+                    f"{self.MAX_ZIP_FILE_READ_BYTES // 1_000_000}MB read budget for one file, "
+                    f"so members from {member!r} on were never analysed. NOT a clean verdict "
+                    f"for the rest of the archive.",
+            severity=Severity.LOW,
+            category=Category.AI_ML,
+            file_path=str(file_path),
+            confidence=0.50,
+            metadata={"skipped_reason": "file_read_budget", "zip_member": member},
+        )
+
+    def _scan_zip_bytes(
+        self, blob: bytes | _FileWindow, prefix: str, file_path: Path,
+        spent: list[int] | None = None,
+    ) -> list[Finding]:
+        """Scan every pickle member of a nested zip archive.
 
         Shared by the nested-zip descent (a `.pt` inside a `.mar`) and the tar
-        container walk (a zip-format checkpoint inside a `.nemo`); both hold
-        the inner archive as bytes rather than as a file on disk.
+        container walk (a zip-format checkpoint inside a `.nemo`). The archive
+        is bytes in memory, or, when it is past the member cap but sits
+        uncompressed in its outer layer, a window onto it read in place. The
+        lied-header fallbacks read raw bytes from either.
         """
         findings: list[Finding] = []
+        source = blob
         try:
-            with zipfile.ZipFile(io.BytesIO(blob)) as inner_zf:
+            with zipfile.ZipFile(io.BytesIO(blob) if isinstance(blob, bytes) else blob) as inner_zf:
                 # Raw inner names, not prefixed: joining a benign prefix onto
                 # an absolute inner name ("prefix//etc/x") would hide the leading
                 # slash from the absolute-path check.
@@ -2882,26 +3476,52 @@ class ModelFileScanner:
                     [inner.orig_filename for inner in inner_zf.infolist()], file_path,
                 ))
                 findings.extend(self._archive_link_target_finding(
-                    self._zip_symlink_targets(inner_zf, blob), file_path,
+                    self._zip_symlink_targets(inner_zf, source), file_path,
                 ))
                 for inner in inner_zf.infolist():
+                    if spent is not None and spent[0] > self.MAX_ZIP_FILE_READ_BYTES:
+                        findings.append(self._read_budget_finding(file_path, f"{prefix}/{inner.filename}"))
+                        break
                     # The raw-bytes fallback gets the archive's own bytes:
                     # local-header offsets are relative to this in-memory
                     # archive, not to any file on disk.
-                    if not self._zip_member_may_be_pickle(inner_zf, inner, blob):
+                    if not self._zip_member_may_be_pickle(inner_zf, inner, source):
                         continue
+                    oversized = False
                     try:
                         data = self._read_zip_member_capped(
                             inner_zf, inner.filename, self.MAX_ZIP_MEMBER_BYTES,
                         )
+                        oversized = data is None
                     except (OSError, zipfile.BadZipFile, RuntimeError,
                             NotImplementedError, ValueError, EOFError):
                         # Same lied-metadata shape one level up: the strict
                         # reader refuses, the bytes are plainly there.
-                        data = self._read_zip_member_raw(blob, inner)
-                    if data is None:
-                        continue
+                        data = self._read_zip_member_raw(source, inner, report_oversized=True)
+                        if data is _ZIP_MEMBER_OVERSIZED:
+                            data, oversized = None, True
                     label = f"{prefix}/{inner.filename}"
+                    if data is None and not oversized:
+                        findings.append(_skip_unverified_finding(
+                            file_path, f"[{label}] Zip member could not be read.",
+                            metadata={"skipped_reason": "unreadable", "zip_member": label},
+                        ))
+                        continue
+                    if oversized:
+                        # A pickle is read from its start, so scan that much
+                        # when it can be read.
+                        try:
+                            with inner_zf.open(inner) as handle:
+                                data = handle.read(self.MAX_ZIP_MEMBER_BYTES)
+                        except (OSError, zipfile.BadZipFile, RuntimeError,
+                                NotImplementedError, ValueError, EOFError):
+                            data = b""
+                        findings.append(self._oversized_member_finding(
+                            file_path, label, None, "zip_member", read_start=bool(data)))
+                    if spent is not None:
+                        spent[0] += len(data)
+                    if self._sniffed_text_not_pickle(inner.filename, data):
+                        continue
                     for f in self._scan_pickle(file_path, data):
                         f.message = f"[{label}] {f.message}"
                         f.metadata = {**(f.metadata or {}), "zip_member": label}
@@ -2982,7 +3602,8 @@ class ModelFileScanner:
     _ZIP_SYMLINK_TARGET_MAX_BYTES = 4096
 
     def _read_zip_symlink_target(
-        self, zf: zipfile.ZipFile, info: zipfile.ZipInfo, source: Path | bytes | None,
+        self, zf: zipfile.ZipFile, info: zipfile.ZipInfo,
+        source: Path | bytes | _FileWindow | None,
     ) -> str | None:
         """The head of a zip symlink member's content: its link target.
 
@@ -3000,17 +3621,17 @@ class ModelFileScanner:
                 NotImplementedError, ValueError, EOFError):
             if source is None:
                 return None
-            blob = self._read_zip_member_raw(source, info)
+            blob = self._read_zip_member_raw(source, info, head_bytes=cap)
             if not isinstance(blob, bytes):
                 return None
-            raw = blob[:cap]
+            raw = blob
         # The target is a path. Decode leniently: the traversal and absolute
         # markers are ASCII, so an undecodable tail never hides them, and a
         # decode error must not turn a link check into a scan failure.
         return raw.decode("utf-8", "surrogateescape")
 
     def _zip_symlink_targets(
-        self, zf: zipfile.ZipFile, source: Path | bytes | None,
+        self, zf: zipfile.ZipFile, source: Path | bytes | _FileWindow | None,
     ) -> list[tuple[str, str]]:
         """(member name, link target) for every zip member stored as a symlink.
 
@@ -3045,7 +3666,7 @@ class ModelFileScanner:
         Conservative by construction, mirroring MFV-ARCHIVE-001: a non-link
         member never reaches here, and `_unsafe_name_reason` returns None for a
         safe in-tree relative target such as `weights/shard1`, so only a
-        hostile target fires. An absolute target with no `..` (`/etc/passwd`)
+        hostile target fires. An absolute target with no `..` (a system file path)
         still fires, because `_unsafe_name_reason` flags a leading `/`.
         """
         problems: list[str] = []
@@ -3102,24 +3723,28 @@ class ModelFileScanner:
             with zf:
                 names = [info.filename for info in zf.infolist()]
                 sources = classify_sources(names)
-                presence = source_presence(file_path, sources)
-                if presence is not None:
-                    findings.append(presence)
+                findings.extend(source_presence(file_path, sources))
                 findings.extend(package_source_findings(
                     zf, file_path, sources.get("torch_package", [])))
                 findings.extend(self._archive_member_name_finding(
                     [info.orig_filename for info in zf.infolist()], file_path))
                 findings.extend(self._archive_link_target_finding(
                     self._zip_symlink_targets(zf, file_path), file_path))
+                spent = [0]  # decompressed bytes read so far, against MAX_ZIP_FILE_READ_BYTES
                 for info in zf.infolist():
                     name = info.filename
+                    if spent[0] > self.MAX_ZIP_FILE_READ_BYTES:
+                        findings.append(self._read_budget_finding(file_path, name))
+                        break
                     if not self._zip_member_may_be_pickle(zf, info, file_path):
-                        findings.extend(self._scan_nested_zip_member(zf, info, file_path))
+                        findings.extend(self._scan_nested_zip_member(zf, info, file_path, spent))
                         continue
+                    raw_read = False
                     try:
                         inner = self._read_zip_member_capped(zf, name, self.MAX_ZIP_MEMBER_BYTES)
                     except (OSError, zipfile.BadZipFile, RuntimeError,
                             NotImplementedError, ValueError, EOFError):
+                        raw_read = True
                         # A member the strict reader refuses is NOT evidence of
                         # safety, and skipping it silently reported the file
                         # clean. The refusal is usually a lie: setting the
@@ -3149,6 +3774,18 @@ class ModelFileScanner:
                         )
                         if inner is None:
                             continue
+                    if (inner is None or inner is _ZIP_MEMBER_OVERSIZED) and not self._zip_bomb_like(info):
+                        # Just big (a data.pkl with tensors pickled inline), not a
+                        # bomb: a pickle is read from its start, so analyse the
+                        # capped prefix and say the rest was not checked.
+                        if raw_read:
+                            inner = self._read_zip_member_raw(
+                                file_path, info, head_bytes=self.MAX_ZIP_MEMBER_BYTES)
+                        else:
+                            with zf.open(name) as handle:
+                                inner = handle.read(self.MAX_ZIP_MEMBER_BYTES)
+                        findings.append(self._oversized_member_finding(
+                            file_path, name, info.file_size, "zip_member", read_start=True))
                     if inner is None or inner is _ZIP_MEMBER_OVERSIZED:
                         findings.append(Finding(
                             rule_id="MFV-PICKLE-003",
@@ -3162,9 +3799,12 @@ class ModelFileScanner:
                             metadata={"zip_member": name, "skipped_reason": "oversized_decompressed"},
                         ))
                         continue
+                    spent[0] += len(inner)
                     exec_hits = _find_embedded_executables(inner)
                     if exec_hits:
                         findings.append(self._executable_finding(file_path, exec_hits, member=name))
+                    if self._sniffed_text_not_pickle(name, inner):
+                        continue
                     is_data_pkl = name.rsplit("/", 1)[-1] == "data.pkl"
                     for f in self._scan_pickle(file_path, inner, loader_unpickles=is_data_pkl):
                         f.message = f"[{name}] {f.message}"
@@ -3539,7 +4179,9 @@ class ModelFileScanner:
                         f"{', '.join(traversal_paths[:5])}. If referenced via "
                         f"external_data, this escapes the model's own directory when "
                         f"the weights are loaded.",
-                severity=Severity.MEDIUM,
+                # Only an external_data location is a path the loader opens; any other
+                # string (a training path in metadata) is a note.
+                severity=Severity.MEDIUM if bad_locations else Severity.INFO,
                 category=Category.PATH_TRAVERSAL,
                 file_path=str(file_path),
                 confidence=0.5,
@@ -4009,6 +4651,12 @@ class ModelFileScanner:
         header_len = int.from_bytes(data[8:8 + size_len], "little")
         return 8 + size_len + header_len <= len(data)
 
+    def _npy_holds_objects(self, data: bytes) -> bool:
+        """Whether `data` opens with a .npy header for an object array, which
+        numpy.load(allow_pickle=True) unpickles."""
+        parsed = self._parse_npy_header(data)
+        return parsed is not None and _npy_descr_has_object(parsed[0].get("descr", ""))
+
     def _parse_npy_header(self, data: bytes) -> tuple[dict[str, Any], int] | None:
         """Parse a .npy file's header dict and return (header, data_offset).
 
@@ -4176,10 +4824,28 @@ class ModelFileScanner:
                     # with the .npy magic. _scan_npy_bytes skips the rest.
                     for name in zf.namelist():
                         try:
+                            # Only a member opening with the .npy magic can be
+                            # unpickled (_scan_npy_bytes skips the rest), so a
+                            # big archive is not read twice for nothing.
+                            with zf.open(name) as handle:
+                                if handle.read(6) != self._NPY_MAGIC:
+                                    continue
                             member_data = self._read_zip_member_capped(zf, name, self.MAX_ZIP_MEMBER_BYTES)
                         except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, EOFError):
                             continue
                         if member_data is None:
+                            # Past the cap. numpy unpickles an object array from just past
+                            # its header, so scan the start; a numeric array says nothing.
+                            try:
+                                with zf.open(name) as handle:
+                                    member_data = handle.read(self.MAX_ZIP_MEMBER_BYTES)
+                            except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, EOFError):
+                                continue
+                            member_findings = self._scan_npy_bytes(file_path, member_data, member=name)
+                            if self._npy_holds_objects(member_data):
+                                member_findings.append(self._oversized_member_finding(
+                                    file_path, name, None, "zip_member", read_start=True))
+                            findings.extend(member_findings)
                             continue
                         findings.extend(self._scan_npy_bytes(file_path, member_data, member=name))
             except (zipfile.BadZipFile, OSError) as exc:

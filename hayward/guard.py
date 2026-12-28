@@ -13,6 +13,11 @@ the bytes. A global the CLI's pickle classifier denies raises
 `UnsafeModelError` there, before it is imported; so does one whose imported
 object is a denied callable under another name (`logging.os`, an alias).
 
+Remote code is the exception to that: while the guard is installed, code
+transformers runs from a model repo (trust_remote_code=True) is refused
+before it runs, at any time, unless `install(remote_code=[...])` names the
+repo.
+
 Outside a guarded load the hook does nothing, so `pickle.loads`,
 multiprocessing and other in-process unpickling are untouched. That also
 means `pickle.loads`, an `Unpickler` used directly, dill's and cloudpickle's
@@ -33,7 +38,15 @@ the format of the loader reading it, not as its name says. Coverage findings
 (MFV-SKIP-*) from the scan warn rather than block: the load-time check still
 covers that file. A stream that cannot seek is not pre-scanned.
 
-`install(fail_on=..., mode=..., max_size=..., prescan=..., strict=...)`
+With `install(verified=True)` the bytes a loader is about to read (a file by
+path, or a seekable stream) are first looked up by SHA-256 in the signed verdict
+log (`hayward verify --sha256`). Anything the log does not vouch for gets a
+warning, and `verified="strict"` refuses it. Vouching skips no check: the
+service may have read the file as another format, in part, or with older rules,
+so the static scan and the load-time check still run.
+
+`install(fail_on=..., mode=..., max_size=..., prescan=..., strict=...,
+remote_code=..., verified=...)`
 changes the settings, `uninstall()` restores the loaders and turns the hook
 off (an audit hook cannot be removed), and `HAYWARD_GUARD=off` makes the
 import a no-op. Warn mode warns and loads.
@@ -43,15 +56,18 @@ from __future__ import annotations
 
 import _compat_pickle
 import functools
+import hashlib
 import os
 import pickle
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import types
 import warnings
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from hayward._pickle_engine import _classify_pickle_global, _laundered_denied_ref
@@ -74,9 +90,22 @@ _mode = "block"
 _max_size: int | None = None  # None keeps the scanner's own 500MB cap
 _prescan = True
 _strict = False
+_verified: bool | str = False  # False, True or "strict"
+# The verdict log, looked up once per process: the checkpoint (or why there is no
+# usable one) and the shards fetched from it. Cleared by install().
+_log: dict = {}
+# File sha256 by the same file identity as _memo.
+_hashes: dict[tuple, str] = {}
 # In strict mode these are refused whatever `fail_on` says: each reports a
-# global that is not on the known-safe list.
-_STRICT_RULES = frozenset({"MFV-PICKLE-001", "MFV-PICKLE-004", "MFV-PICKLE-005"})
+# global that is not on the known-safe list, or remote code from a repo that
+# install(remote_code=...) does not name.
+_STRICT_RULES = frozenset({"MFV-PICKLE-001", "MFV-PICKLE-004", "MFV-PICKLE-005", "MFV-HF-002"})
+# Repos (org/name) and local folder names whose remote code may run, each as
+# the tuple of path parts transformers files it under, see _module_parts.
+_remote_code: frozenset[tuple[str, ...]] = frozenset()
+_vet_remote_code = False
+_vet_cache: dict[tuple[str, int, int], tuple[bool, str]] = {}
+_MAX_REMOTE_CODE_BYTES = 5 * 1024 * 1024
 _hook_on = False  # the audit hook stays registered once added; this turns it off
 _hook_added = False
 _patched: list[tuple[object, str, object]] = []
@@ -162,6 +191,106 @@ def _scan_stream(stream, suffix: str | None, label: str) -> list[Finding]:
 
 def _resolve(path) -> str:
     return os.path.realpath(os.fsdecode(path))
+
+
+def _hash_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _file_sha256(path: str) -> str:
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns)
+    digest = _hashes.get(key)
+    if digest is None:
+        digest = _hashes[key] = _hash_file(path)
+    return digest
+
+
+def _not_vouched(digest: str) -> str | None:
+    """Why the verdict log does not vouch for these bytes, or None when it does: every
+    current verdict for them is clean with no coverage gap. The checkpoint is fetched
+    once per process, and a failure is not retried, so loads do not each wait on it."""
+    from hayward import receipt, verify
+
+    errors = (OSError, ValueError, KeyError, TypeError, AttributeError, receipt.SignatureError)
+    log = _log  # install() may clear it on another thread: work on what was there
+    if "checkpoint" not in log:
+        try:
+            found, error = verify.fetch_checkpoint(), None
+        except ImportError:
+            found, error = None, 'the verdict log could not be checked: it needs pip install "hayward[sign]"'
+        except errors as exc:
+            found, error = None, f"the verdict log could not be checked ({verify._printable(exc)})"
+        log.update(checkpoint=found, error=error, shards={})
+    if log.get("checkpoint") is None:
+        return log.get("error") or "the verdict log could not be checked"
+    n, statement, signed_at = log["checkpoint"]
+    if datetime.now(timezone.utc) - signed_at > verify.MAX_CHECKPOINT_AGE:
+        return f"its newest checkpoint was signed over {verify.MAX_CHECKPOINT_AGE.days} days ago"
+    shards = log.setdefault("shards", {})
+    prefix = digest[:2]
+    if prefix not in shards:
+        try:
+            shards[prefix] = verify.fetch_shard(statement, n, prefix)
+        except errors as exc:
+            shards[prefix] = f"the verdict log could not be checked ({verify._printable(exc)})"
+    shard = shards[prefix]
+    if isinstance(shard, str):
+        return shard
+    entries = shard.get(digest) or []
+    if not entries:
+        return "it has no current verdict"
+    if any(not isinstance(e, dict) or e.get("verdict") != "clean" or verify.has_gap(e) for e in entries):
+        return "its verdict is not clean with every part read"
+    return None
+
+
+def _source_sha256(source, takes_path: bool) -> tuple[str | None, str | None]:
+    """(sha256 of what the loader will read, None) or (None, why it cannot be hashed)."""
+    if takes_path and isinstance(source, (str, bytes, os.PathLike)):
+        path = _resolve(source)
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                # A pipe or device could serve the hash one stream and the loader another.
+                return None, "it is not a regular file"
+            return _file_sha256(path), None
+        except OSError as exc:
+            return None, f"it could not be read ({exc.strerror or 'error'})"
+    seekable = getattr(source, "seekable", None)
+    if hasattr(source, "read") and seekable is not None and seekable():
+        # What the loader reads: the rest of the stream from where it stands.
+        start = source.tell()
+        h = hashlib.sha256()
+        try:
+            for block in iter(lambda: source.read(1 << 20), b""):
+                h.update(block)
+        finally:
+            source.seek(start)
+        return h.hexdigest(), None
+    return None, "it is read from a stream that cannot be looked up by hash"
+
+
+def _require_vouched(source, takes_path: bool, label: str) -> None:
+    """With install(verified=...): look the bytes a loader is about to read up in the
+    verdict log. Not vouched for: UnsafeModelError in strict mode, else a warning.
+    Vouching skips nothing: the pre-scan and the load-time check still run, since the
+    service may have read the file as another format, in part, or with older rules."""
+    digest, reason = _source_sha256(source, takes_path)
+    if digest is not None:
+        reason = _not_vouched(digest)
+        if reason is None:
+            return
+    if _verified == "strict":
+        raise UnsafeModelError(label, [], f"hayward refused {label}: it is not vouched for by the "
+                                          f"verdict log, because {reason}.")
+    then = "scanning it locally" if _prescan else "only the load-time check applies"
+    # stacklevel 3 points the warning at the caller of the patched loader.
+    warnings.warn(f"hayward: {label} is not vouched for by the verdict log, because {reason}; {then}.",
+                  stacklevel=3)
 
 
 def _rereads_scanned_source(source, scanned: list) -> bool:
@@ -285,7 +414,105 @@ def _refused_global(module, name) -> tuple[str, str] | None:
     return None
 
 
+def _module_parts(name: str) -> tuple[str, ...]:
+    """The folders transformers files `name`'s code under: each part made a
+    valid identifier the way its _sanitize_module_name does."""
+    parts = []
+    for part in name.split("/"):
+        part = part.replace(".", "_dot_").replace("-", "_hyphen_")
+        parts.append("_" + part if part[:1].isdigit() else part)
+    return tuple(parts)
+
+
+def _vet_with_buckthorn(filename: str) -> tuple[bool, str]:
+    """Return (allowed, reason) by checking a remote-code .py file with Buckthorn."""
+    try:
+        st = os.stat(filename)
+    except OSError as exc:
+        return False, f"could not read remote code file: {exc}"
+    if st.st_size > _MAX_REMOTE_CODE_BYTES:
+        return False, f"remote code exceeds {_MAX_REMOTE_CODE_BYTES} bytes"
+    key = (filename, st.st_size, st.st_mtime_ns)
+    if key in _vet_cache:
+        return _vet_cache[key]
+    try:
+        from buckthorn import hf as bkt_hf
+    except ImportError:
+        return False, "buckthorn is not installed to vet remote code"
+    try:
+        raw = Path(filename).read_bytes()
+    except OSError as exc:
+        return False, f"could not read remote code file: {exc}"
+    if hasattr(bkt_hf, "scan_code_bytes"):
+        result = bkt_hf.scan_code_bytes(Path(filename).name, raw)
+        verdict = result.verdict
+        findings = result.findings
+    else:
+        findings = bkt_hf._check_code(Path(filename).name, raw, set())
+        verdict = (
+            "flagged"
+            if any(f.severity.value != "info" for f in findings)
+            else "not_verified"
+            if any(f.rule_id.startswith("BKT-SKIP-") for f in findings)
+            else "clean"
+        )
+    if verdict == "clean":
+        outcome = (True, "")
+    else:
+        summary = "; ".join(f"{f.rule_id}: {f.message}" for f in findings[:3]) or verdict
+        outcome = (False, f"buckthorn verdict {verdict} ({summary})")
+    _vet_cache[key] = outcome
+    return outcome
+
+
+def _check_remote_code(code) -> None:
+    """transformers runs a repo's own .py files (trust_remote_code=True) from
+    its dynamic-module cache, laid out as transformers_modules/<org>/<name>/
+    <commit>/ for a Hub repo and transformers_modules/<folder>/<hash>/ for a
+    local one. The exec audit event fires before any of that code runs."""
+    filename = getattr(code, "co_filename", "")
+    if not isinstance(filename, str) or "transformers_modules" not in filename:
+        return
+    parts = Path(filename).parts
+    if "transformers_modules" not in parts[:-1]:
+        return
+    if not code.co_names:
+        return  # the empty package __init__.py files transformers writes
+    last = max(i for i, part in enumerate(parts[:-1]) if part == "transformers_modules")
+    folders = parts[last + 1:-1]
+    # The last folder is the commit or content hash; what precedes it names the repo.
+    if folders[:-1] in _remote_code:
+        return
+    repo = "/".join(folders[:-1]) or filename
+    if _vet_remote_code:
+        allowed, reason = _vet_with_buckthorn(filename)
+        if allowed:
+            return
+        message = (
+            f"transformers is about to run Python code from the model repo {repo} "
+            f"({parts[-1]}), loaded with trust_remote_code=True, and {reason}."
+        )
+    else:
+        message = (
+            f"transformers is about to run Python code from the model repo {repo} "
+            f"({parts[-1]}), loaded with trust_remote_code=True. To allow this "
+            f"repo, call hayward.guard.install(remote_code=[...]) with its id."
+        )
+    _enforce([Finding(
+        rule_id="MFV-HF-002",
+        message=message,
+        severity=Severity.HIGH,
+        category=Category.INJECTION,
+        file_path=filename,
+        cwe_ids=[94],
+        metadata={"at": "load time", "repo": repo},
+    )], repo)
+
+
 def _audit(event: str, args: tuple) -> None:
+    if event == "exec" and _hook_on:
+        _check_remote_code(args[0])
+        return
     if event != "pickle.find_class" or not _hook_on:
         return
     labels = getattr(_local, "labels", None)
@@ -354,11 +581,11 @@ def _wrap(module_name: str, original, param: str, suffix: str | None):
         labels = _local.__dict__.setdefault("labels", [])
         source = args[0] if args else kwargs[param]
         label = _label(source, labels)
-        key = None
-        if _prescan:
-            if scanned and _rereads_scanned_source(source, scanned):
-                return original(*args, **kwargs)
-            key = _check(source, suffix, takes_path, label)
+        if scanned and _rereads_scanned_source(source, scanned):
+            return original(*args, **kwargs)
+        if _verified:
+            _require_vouched(source, takes_path, label)
+        key = _check(source, suffix, takes_path, label) if _prescan else None
         scanned.append(key)
         labels.append(label)
         try:
@@ -419,7 +646,8 @@ _hook = _ImportHook()
 
 def install(
     fail_on: str = "high", mode: str = "block", max_size: int | None = None,
-    prescan: bool = True, strict: bool = False,
+    prescan: bool = True, strict: bool = False, remote_code: tuple[str, ...] | list[str] = (),
+    verified: bool | str = False, vet_remote_code: bool = False,
 ) -> None:
     """Turn on the load-time check and patch the supported loaders. Calling it
     again replaces the settings.
@@ -431,17 +659,41 @@ def install(
     load-time check alone. `prescan=False` keeps only the load-time check.
     `strict=True` also refuses every global that is not on the scanner's
     known-safe list, at load time and in the pre-scan, whatever `fail_on` is.
+    `remote_code` names the repos (`org/name`) or local model folders whose own
+    Python code transformers may run with trust_remote_code=True; any other
+    is refused as MFV-HF-002.
+    `vet_remote_code=True` asks Buckthorn to statically scan unallowlisted
+    `transformers_modules` Python files before exec; flagged, unverified, or
+    missing Buckthorn still fails closed as MFV-HF-002.
+    `verified=True` looks the bytes each loader reads up in the signed verdict log
+    (as `hayward verify --sha256` does) and warns about anything it does not vouch
+    for; `verified="strict"` refuses it. Every other check still runs. It needs
+    hayward[sign] and the network.
     """
     global _limit, _mode, _max_size, _prescan, _strict, _hook_on, _hook_added
+    global _remote_code, _verified, _vet_remote_code
     if fail_on not in _THRESHOLDS:
         raise ValueError(f"fail_on must be one of {', '.join(_THRESHOLDS)}")
     if mode not in ("block", "warn"):
         raise ValueError("mode must be 'block' or 'warn'")
     if max_size is not None and max_size <= 0:
         raise ValueError("max_size must be a positive byte count")
+    if verified not in (False, True, "strict"):
+        raise ValueError('verified must be False, True or "strict"')
+    if isinstance(remote_code, str):
+        raise ValueError("remote_code must be a list of repo ids, not one string")
+    if any(not name.strip("/") for name in remote_code):
+        raise ValueError("remote_code entries must be repo ids or folder names, not empty")
     uninstall()
     _limit, _mode, _max_size, _prescan = _THRESHOLDS[fail_on], mode, max_size, prescan
     _strict = bool(strict)
+    _verified = verified
+    _vet_remote_code = bool(vet_remote_code)
+    _log.clear()
+    _vet_cache.clear()
+    # transformers 4.x filed the name as is; newer releases sanitize it.
+    _remote_code = frozenset(form for name in remote_code
+                             for form in (tuple(name.strip("/").split("/")), _module_parts(name.strip("/"))))
     _memo.clear()  # a different cap can change a file's findings
     for name in _TARGETS:
         if name in sys.modules:
@@ -465,5 +717,20 @@ def uninstall() -> None:
         sys.meta_path.remove(_hook)
 
 
-if os.environ.get("HAYWARD_GUARD", "").lower() != "off":
-    install()
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _install_from_env() -> None:
+    if os.environ.get("HAYWARD_GUARD", "").lower() == "off":
+        return
+    fail_on = os.environ.get("HAYWARD_GUARD_FAIL_ON", "high").strip().lower() or "high"
+    mode = os.environ.get("HAYWARD_GUARD_MODE", "block").strip().lower() or "block"
+    strict = _env_flag("HAYWARD_GUARD_STRICT")
+    vet = _env_flag("HAYWARD_GUARD_VET_REMOTE_CODE")
+    raw_repos = os.environ.get("HAYWARD_GUARD_REMOTE_CODE", "")
+    repos = [r.strip() for r in raw_repos.split(",") if r.strip()]
+    install(fail_on=fail_on, mode=mode, strict=strict, remote_code=repos, vet_remote_code=vet)
+
+
+_install_from_env()
